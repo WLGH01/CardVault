@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>CardVault</Name>
+  <Repository>ghcr.io/wlgh01/cardvault:latest</Repository>
+  <Registry>https://ghcr.io</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <MyMAC/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/WLGH01/CardVault/issues</Support>
+  <Project>https://github.com/WLGH01/CardVault</Project>
+  <ReadMe>https://github.com/WLGH01/CardVault/blob/main/README.md</ReadMe>
+  <Overview>CardVault（角色卡中央仓库与双端同步管理系统）单容器部署：FastAPI 后端与 React 前端已打包为单一镜像，单端口对外提供服务。
+
+【核心功能】
+- 统一仓储：支持 PNG (V2/V3 chara/ccv3) 与 JSON 角色卡批量导入、酒馆内嵌标签自动提取、组合筛选、版本历史快照回退、软删除回收站及预设仓储。
+- 深度编辑与娱乐：角色设定 / 内嵌世界书 / 正则脚本可视化编辑（含实时预览测试台）、随机三选一 3D 翻牌抽卡。
+- 双端同步中心：通过拖拽画布与 SillyTavern 插件 (st-extension) 及 RP-Hub (rphub-integration) 双向同步调度。
+- AI 辅助改卡：支持标准 OpenAI 兼容 API 与 Google Antigravity ACP，提供全局提示词管理、Diff 对比确认与修改前自动快照。
+- 安全迁移：支持一键导出全量单文件 .cvbak 归档（含 SQLite 一致性快照、角色卡原图与预设）并完整恢复。
+
+【数据持久化】
+- 所有可变数据（cardvault.db、avatars/、backups/、exports/、.api_key）均统一保存在容器内 /app/data（默认映射至 /mnt/user/appdata/cardvault）。
+- 删除或重建容器不会丢失任何角色卡或配置数据。
+
+【端口说明】
+- 宿主机默认映射端口 18090（避开本机已占用的 8000 端口，紧邻 RP-Hub 的 18080）。
+
+【镜像与更新】
+- 镜像 ghcr.io/wlgh01/cardvault:latest 由 GitHub Actions 在推送 main 时自动构建（linux/amd64 + linux/arm64）。
+- 首次部署前请确保 GitHub Packages 中的 cardvault 包已设为 Public（或在 Unraid 登录 GHCR 凭证）。</Overview>
+  <Category>Tools:Other</Category>
+  <WebUI>http://[IP]:[PORT:18090]/</WebUI>
+  <TemplateURL/>
+  <Icon>https://github.com/WLGH01.png</Icon>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Web Port" Target="8000" Default="18090" Mode="tcp" Description="Web 访问端口：宿主机 18090 映射到容器 8000（本机 8000 已被占用，因此默认使用 18090）。" Type="Port" Display="always" Required="true" Mask="false">18090</Config>
+  <Config Name="AppData" Target="/app/data" Default="/mnt/user/appdata/cardvault" Mode="rw" Description="统一持久化数据目录（可读写）：包含 SQLite 数据库、角色卡原图 avatars、版本快照与 .cvbak 备份。" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cardvault</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Unraid 文件属主 UID（nobody = 99）。" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Unraid 文件属组 GID（users = 100）。" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="022" Mode="" Description="默认权限掩码。" Type="Variable" Display="advanced" Required="false" Mask="false">022</Config>
+  <Config Name="TZ" Target="TZ" Default="Asia/Shanghai" Mode="" Description="容器时区。" Type="Variable" Display="advanced" Required="false" Mask="false">Asia/Shanghai</Config>
+  <Config Name="CARDVAULT_PORT" Target="CARDVAULT_PORT" Default="8000" Mode="" Description="容器内部 FastAPI 监听端口（与 Web Port 容器端口保持一致，通常无需修改）。" Type="Variable" Display="advanced" Required="false" Mask="false">8000</Config>
+  <Config Name="CARDVAULT_DATA_DIR" Target="CARDVAULT_DATA_DIR" Default="/app/data" Mode="" Description="容器内部持久化数据路径，对应 AppData 挂载。" Type="Variable" Display="advanced" Required="false" Mask="false">/app/data</Config>
+  <Config Name="CARDVAULT_API_KEY" Target="CARDVAULT_API_KEY" Default="" Mode="" Description="可选固定 X-API-Key；留空时首次启动会在 /app/data/.api_key 自动生成随机密钥。" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <TailscaleStateDir/>
+</Container>
