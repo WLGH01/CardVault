@@ -20,6 +20,7 @@ from app.services.card_service import (
     export_card_bytes,
     get_avatar_path,
     get_card_detail,
+    get_or_create_avatar_thumb,
     import_card_file,
     list_cards,
     replace_card_avatar,
@@ -170,12 +171,30 @@ def batch_delete_cards(
 def get_card_avatar(
     card_id: str,
     request: Request,
+    thumb: bool = Query(default=False),
+    w: int = Query(default=480, ge=120, le=1200),
+    v: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> FileResponse:
+    headers = {
+        "Cache-Control": "public, max-age=31536000, immutable" if v else "public, max-age=3600"
+    }
+    if thumb:
+        thumb_res = get_or_create_avatar_thumb(
+            db,
+            request.app.state.settings,
+            card_id,
+            width=w,
+        )
+        if thumb_res is None:
+            raise HTTPException(status_code=404, detail="Avatar not found")
+        thumb_path, media_type = thumb_res
+        return FileResponse(path=thumb_path, media_type=media_type, headers=headers)
+
     avatar = get_avatar_path(db, request.app.state.settings, card_id)
     if avatar is None:
         raise HTTPException(status_code=404, detail="Avatar not found")
-    return FileResponse(path=avatar, media_type="image/png")
+    return FileResponse(path=avatar, media_type="image/png", headers=headers)
 
 
 @router.get("/{card_id}/export")

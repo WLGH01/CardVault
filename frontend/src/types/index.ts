@@ -15,6 +15,7 @@ export interface CardSummary {
   creator: string;
   has_avatar: boolean;
   avatar_url: string | null;
+  thumb_url: string | null;
   source_format: string;
   platform_support: PlatformSupport;
   rating: number;

@@ -271,19 +271,19 @@ export function SettingsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">备份恢复与 AI 设置</h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <h1 className="text-2xl font-bold tracking-tight text-ink">备份恢复与 AI 设置</h1>
+          <p className="mt-1 text-sm text-ink-muted">
             管理 OpenAI 兼容 API / Google ACP、全局改卡提示词模板与全量 `.cvbak` 备份恢复
           </p>
         </div>
 
-        <div className="flex rounded-xl border border-slate-800 bg-surface-900 p-1 text-sm">
+        <div className="flex rounded-xl border border-line bg-panel p-1 text-sm">
           <button
             onClick={() => setTab("ai")}
             className={`flex items-center gap-2 rounded-lg px-4 py-2 font-medium transition-colors ${
               tab === "ai"
                 ? "bg-indigo-600 text-white"
-                : "text-slate-400 hover:text-slate-200"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
             <Bot className="h-4 w-4" />
@@ -294,7 +294,7 @@ export function SettingsPage() {
             className={`flex items-center gap-2 rounded-lg px-4 py-2 font-medium transition-colors ${
               tab === "backup"
                 ? "bg-indigo-600 text-white"
-                : "text-slate-400 hover:text-slate-200"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
             <HardDriveDownload className="h-4 w-4" />
@@ -307,9 +307,9 @@ export function SettingsPage() {
       {tab === "ai" && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[280px_1fr]">
           {/* 配置列表 */}
-          <div className="space-y-3 rounded-2xl border border-slate-800 bg-surface-900 p-4">
+          <div className="cv-card-elevated space-y-3 rounded-2xl border border-line bg-panel p-4">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-white">AI 接入配置</span>
+              <span className="text-sm font-semibold text-ink">AI 接入配置</span>
               <Button size="sm" variant="secondary" onClick={() => void handleCreateConfig()}>
                 <Plus className="h-3.5 w-3.5" />
                 新增
@@ -324,19 +324,19 @@ export function SettingsPage() {
                     onClick={() => selectConfigIntoForm(cfg)}
                     className={`cursor-pointer rounded-xl border p-3 transition-colors ${
                       selected
-                        ? "border-indigo-500 bg-indigo-950/30"
-                        : "border-slate-800 bg-surface-950/60 hover:border-slate-700"
+                        ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30"
+                        : "border-line bg-inset hover:border-line-strong"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-white">{cfg.name}</span>
+                      <span className="truncate text-sm font-medium text-ink">{cfg.name}</span>
                       {cfg.is_default && <Badge tone="emerald">默认</Badge>}
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
+                    <div className="mt-1 flex items-center justify-between text-[11px] text-ink-muted">
                       <span>
                         {cfg.provider === "openai_compat" ? "OpenAI 兼容" : "Google ACP"}
                       </span>
-                      <span className="truncate max-w-[110px]">{cfg.model || "未设模型"}</span>
+                      <span className="max-w-[110px] truncate">{cfg.model || "未设模型"}</span>
                     </div>
                   </div>
                 );
@@ -347,9 +347,9 @@ export function SettingsPage() {
           {/* 详细配置 + 全局提示词 */}
           {activeConfig && (
             <div className="space-y-6">
-              <div className="space-y-4 rounded-2xl border border-slate-800 bg-surface-900 p-6">
+              <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="text-base font-semibold text-white">通道参数设置</h2>
+                  <h2 className="text-base font-semibold text-ink">通道参数设置</h2>
                   <div className="flex flex-wrap items-center gap-2">
                     {!activeConfig.is_default && (
                       <Button
@@ -376,7 +376,7 @@ export function SettingsPage() {
                         variant="ghost"
                         onClick={() => void handleDeleteConfig(activeConfig.id)}
                       >
-                        <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                        <Trash2 className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />
                       </Button>
                     )}
                   </div>
@@ -384,19 +384,19 @@ export function SettingsPage() {
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">配置名称</label>
+                    <label className="mb-1 block text-xs text-ink-muted">配置名称</label>
                     <input
                       value={editName}
                       onChange={(e) => setEditName(e.target.value)}
-                      className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                      className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">接口协议类型</label>
+                    <label className="mb-1 block text-xs text-ink-muted">接口协议类型</label>
                     <select
                       value={editProvider}
                       onChange={(e) => setEditProvider(e.target.value as AIProviderType)}
-                      className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                      className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                     >
                       <option value="openai_compat">标准 OpenAI 兼容 API</option>
                       <option value="google_acp">Google Antigravity ACP</option>
@@ -406,7 +406,7 @@ export function SettingsPage() {
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">
+                    <label className="mb-1 block text-xs text-ink-muted">
                       {editProvider === "openai_compat"
                         ? "Base URL（如 https://api.openai.com/v1）"
                         : "ACP Bridge 地址（留空则尝试本机 agy stdio）"}
@@ -419,11 +419,11 @@ export function SettingsPage() {
                           ? "https://api.openai.com/v1"
                           : "http://192.168.1.50:8791/v1/acp 或留空"
                       }
-                      className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                      className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">
+                    <label className="mb-1 block text-xs text-ink-muted">
                       API Key / Bridge Token（留空则保留已存密钥）
                     </label>
                     <input
@@ -435,13 +435,13 @@ export function SettingsPage() {
                           ? `已配置 (${activeConfig.api_key_preview})`
                           : "输入密钥..."
                       }
-                      className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                      className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">
+                  <label className="mb-1 block text-xs text-ink-muted">
                     模型名称（支持手填或拉取可用列表）
                   </label>
                   <div className="flex flex-wrap gap-2">
@@ -449,7 +449,7 @@ export function SettingsPage() {
                       value={editModel}
                       onChange={(e) => setEditModel(e.target.value)}
                       placeholder="例如 gpt-4o-mini / gemini-2.5-pro"
-                      className="flex-1 min-w-[200px] rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                      className="min-w-[200px] flex-1 rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                     />
                     <Button
                       variant="secondary"
@@ -466,7 +466,7 @@ export function SettingsPage() {
                     <select
                       value={editModel}
                       onChange={(e) => setEditModel(e.target.value)}
-                      className="mt-2 w-full rounded-xl border border-indigo-500/40 bg-surface-950 px-3 py-2 text-xs text-indigo-200"
+                      className="mt-2 w-full rounded-xl border border-indigo-400/50 bg-inset px-3 py-2 text-xs text-indigo-700 dark:text-indigo-200"
                     >
                       <option value="">-- 从拉取结果中选择模型 ({fetchedModels.length}) --</option>
                       {fetchedModels.map((m) => (
@@ -480,16 +480,16 @@ export function SettingsPage() {
               </div>
 
               {/* 全局提示词管理区 */}
-              <div className="space-y-4 rounded-2xl border border-slate-800 bg-surface-900 p-6">
+              <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <Sparkles className="h-4 w-4 text-indigo-400" />
-                      <h2 className="text-base font-semibold text-white">
+                      <Sparkles className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+                      <h2 className="text-base font-semibold text-ink">
                         全局提示词管理 (Global System Prompts)
                       </h2>
                     </div>
-                    <p className="mt-0.5 text-xs text-slate-400">
+                    <p className="mt-0.5 text-xs text-ink-muted">
                       在编辑器内发起 AI 改卡请求时，系统将默认注入已启用的对应范围全局提示词。
                     </p>
                   </div>
@@ -503,10 +503,10 @@ export function SettingsPage() {
                   {editPrompts.map((p, idx) => (
                     <div
                       key={p.id}
-                      className="space-y-2.5 rounded-xl border border-slate-800 bg-surface-950/70 p-4"
+                      className="space-y-2.5 rounded-xl border border-line bg-inset p-4"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5 flex-1 min-w-[200px]">
+                        <div className="flex min-w-[200px] flex-1 items-center gap-2.5">
                           <input
                             type="checkbox"
                             checked={p.enabled}
@@ -517,7 +517,7 @@ export function SettingsPage() {
                           <input
                             value={p.name}
                             onChange={(e) => updatePrompt(idx, { name: e.target.value })}
-                            className="flex-1 rounded-lg border border-slate-700 bg-surface-900 px-3 py-1.5 text-sm font-medium text-white"
+                            className="flex-1 rounded-lg border border-line-strong bg-panel px-3 py-1.5 text-sm font-medium text-ink"
                           />
                         </div>
                         <div className="flex items-center gap-2">
@@ -526,7 +526,7 @@ export function SettingsPage() {
                             onChange={(e) =>
                               updatePrompt(idx, { scope: e.target.value as AIScope })
                             }
-                            className="rounded-lg border border-slate-700 bg-surface-900 px-2.5 py-1.5 text-xs text-slate-200"
+                            className="rounded-lg border border-line-strong bg-panel px-2.5 py-1.5 text-xs text-ink-secondary"
                           >
                             <option value="all">全部改卡场景</option>
                             <option value="overview">角色设定</option>
@@ -537,7 +537,7 @@ export function SettingsPage() {
                             onClick={() =>
                               setEditPrompts((prev) => prev.filter((_, i) => i !== idx))
                             }
-                            className="rounded p-1.5 text-rose-400 hover:bg-surface-800"
+                            className="rounded p-1.5 text-rose-500 hover:bg-panel-subtle dark:text-rose-400"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
@@ -548,7 +548,7 @@ export function SettingsPage() {
                         value={p.content}
                         onChange={(e) => updatePrompt(idx, { content: e.target.value })}
                         placeholder="输入全局系统提示词内容..."
-                        className="w-full rounded-lg border border-slate-700 bg-surface-900 p-2.5 text-xs text-slate-200"
+                        className="w-full rounded-lg border border-line-strong bg-panel p-2.5 text-xs text-ink-secondary"
                       />
                     </div>
                   ))}
@@ -575,20 +575,20 @@ export function SettingsPage() {
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             {/* 全量导出 */}
-            <div className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-surface-900 p-6">
+            <div className="cv-card-elevated flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
               <div>
                 <div className="flex items-center gap-3">
-                  <div className="rounded-xl bg-indigo-500/15 p-2.5 text-indigo-400">
+                  <div className="rounded-xl bg-indigo-500/15 p-2.5 text-indigo-500 dark:text-indigo-400">
                     <HardDriveDownload className="h-5 w-5" />
                   </div>
                   <div>
-                    <h2 className="text-lg font-semibold text-white">全量单文件导出 (.cvbak)</h2>
-                    <p className="text-xs text-slate-400">迁移 Unraid 容器或异地灾备的推荐方式</p>
+                    <h2 className="text-lg font-semibold text-ink">全量单文件导出 (.cvbak)</h2>
+                    <p className="text-xs text-ink-muted">迁移 Unraid 容器或异地灾备的推荐方式</p>
                   </div>
                 </div>
 
-                <div className="mt-5 space-y-2 rounded-xl border border-slate-800 bg-surface-950/70 p-4 text-xs text-slate-300">
-                  <div className="font-semibold text-slate-200">归档包含内容：</div>
+                <div className="mt-5 space-y-2 rounded-xl border border-line bg-inset p-4 text-xs text-ink-secondary">
+                  <div className="font-semibold text-ink">归档包含内容：</div>
                   <div>• `manifest.json`（版本清单、各表数据量与 SHA-256 校验摘要）</div>
                   <div>• `database/cardvault.db`（通过 SQLite Online Backup API 导出的 WAL 一致性快照）</div>
                   <div>• `cards/avatars/`（所有角色卡原始 PNG 与版本历史头像）</div>
@@ -608,15 +608,15 @@ export function SettingsPage() {
             </div>
 
             {/* 上传校验与全量恢复 */}
-            <div className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-surface-900 p-6">
+            <div className="cv-card-elevated flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
-                  <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-400">
+                  <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-600 dark:text-emerald-400">
                     <RotateCcw className="h-5 w-5" />
                   </div>
                   <div>
-                    <h2 className="text-lg font-semibold text-white">从 .cvbak 归档全量恢复</h2>
-                    <p className="text-xs text-slate-400">
+                    <h2 className="text-lg font-semibold text-ink">从 .cvbak 归档全量恢复</h2>
+                    <p className="text-xs text-ink-muted">
                       恢复前将自动把当前库完整备份至 `/app/data/backups/` 以防覆盖事故
                     </p>
                   </div>
@@ -625,15 +625,15 @@ export function SettingsPage() {
                 <div
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={handleDrop}
-                  className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-700 bg-surface-950/60 p-6 text-center"
+                  className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-line-strong bg-inset p-6 text-center"
                 >
-                  <Upload className="mb-2 h-7 w-7 text-slate-400" />
-                  <p className="text-xs text-slate-300">
+                  <Upload className="mb-2 h-7 w-7 text-ink-muted" />
+                  <p className="text-xs text-ink-secondary">
                     {selectedFile
                       ? `已选择: ${selectedFile.name} (${formatBytes(selectedFile.size)})`
                       : "拖放 .cvbak 备份文件到此处，或点击选择"}
                   </p>
-                  <label className="mt-3 cursor-pointer rounded-xl bg-surface-800 px-3.5 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-surface-700">
+                  <label className="mt-3 cursor-pointer rounded-xl border border-line-strong bg-panel-subtle px-3.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-panel hover:text-ink">
                     选择 .cvbak 文件
                     <input
                       type="file"
@@ -645,20 +645,20 @@ export function SettingsPage() {
                 </div>
 
                 {inspecting && (
-                  <div className="text-xs text-slate-400">正在校验归档完整性与 SHA-256 签名...</div>
+                  <div className="text-xs text-ink-muted">正在校验归档完整性与 SHA-256 签名...</div>
                 )}
 
                 {inspection && (
                   <div
                     className={`rounded-xl border p-4 text-xs ${
                       inspection.valid
-                        ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
-                        : "border-rose-500/40 bg-rose-950/30 text-rose-100"
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-100"
+                        : "border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-100"
                     }`}
                   >
                     {inspection.valid && inspection.manifest ? (
                       <div className="space-y-1.5">
-                        <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                        <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
                           <FileCheck2 className="h-4 w-4" />
                           校验通过（SHA-256 一致）
                         </div>
@@ -672,7 +672,7 @@ export function SettingsPage() {
                       </div>
                     ) : (
                       <div className="flex items-center gap-2">
-                        <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+                        <ShieldAlert className="h-4 w-4 shrink-0 text-rose-500 dark:text-rose-400" />
                         <span>{inspection.error}</span>
                       </div>
                     )}
@@ -694,11 +694,11 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="rounded-2xl border border-slate-800 bg-surface-900 p-6">
+          <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-6">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h2 className="text-base font-semibold text-white">容器内留存备份记录 (`/app/data/backups`)</h2>
-                <p className="mt-0.5 text-xs text-slate-400">
+                <h2 className="text-base font-semibold text-ink">容器内留存备份记录 (`/app/data/backups`)</h2>
+                <p className="mt-0.5 text-xs text-ink-muted">
                   每次执行恢复前自动生成的防误操作快照均保留在此，支持随时下载回滚
                 </p>
               </div>
@@ -708,35 +708,35 @@ export function SettingsPage() {
             </div>
 
             {loadingHistory ? (
-              <div className="py-6 text-center text-xs text-slate-400">加载备份列表...</div>
+              <div className="py-6 text-center text-xs text-ink-muted">加载备份列表...</div>
             ) : history.length === 0 ? (
-              <div className="flex flex-col items-center py-8 text-xs text-slate-500">
-                <Archive className="mb-2 h-7 w-7 text-slate-600" />
+              <div className="flex flex-col items-center py-8 text-xs text-ink-muted">
+                <Archive className="mb-2 h-7 w-7 text-ink-faint" />
                 暂无自动留存备份（执行恢复操作后将在此生成保护性备份）
               </div>
             ) : (
-              <div className="divide-y divide-slate-800">
+              <div className="divide-y divide-line">
                 {history.map((item) => (
                   <div
                     key={item.filename}
                     className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
                   >
                     <div className="flex items-center gap-2.5">
-                      <span className="font-mono text-xs text-slate-200">{item.filename}</span>
+                      <span className="font-mono text-xs text-ink-secondary">{item.filename}</span>
                       {item.is_auto_backup && <Badge tone="amber">恢复前自动保护</Badge>}
                     </div>
-                    <div className="flex items-center gap-3 text-xs text-slate-400">
+                    <div className="flex items-center gap-3 text-xs text-ink-muted">
                       <span>{formatBytes(item.size_bytes)}</span>
                       <span>{formatDateTime(item.created_at)}</span>
                       <a
                         href={`/api/backup/history/${encodeURIComponent(item.filename)}`}
-                        className="rounded-lg border border-slate-700 bg-surface-800 px-2.5 py-1 text-slate-200 hover:bg-surface-700"
+                        className="rounded-lg border border-line-strong bg-panel-subtle px-2.5 py-1 text-ink-secondary hover:bg-panel hover:text-ink"
                       >
                         下载
                       </a>
                       <button
                         onClick={() => setDeleteTarget(item.filename)}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-surface-800 hover:text-rose-400"
+                        className="rounded-lg p-1.5 text-ink-muted hover:bg-panel-subtle hover:text-rose-500"
                         title="删除备份"
                       >
                         <Trash2 className="h-4 w-4" />

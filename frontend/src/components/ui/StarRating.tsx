@@ -39,7 +39,7 @@ export function StarRating({
               handleStarClick(idx, isLeft);
             }}
           >
-            <Star className={`${starSize} text-slate-700`} />
+            <Star className={`${starSize} text-slate-300 dark:text-slate-700`} />
             {fillPct > 0 && (
               <div
                 className="pointer-events-none absolute inset-0 overflow-hidden"
@@ -51,7 +51,7 @@ export function StarRating({
           </div>
         );
       })}
-      <span className="ml-1 text-xs font-medium text-slate-400">
+      <span className="ml-1 text-xs font-medium text-ink-muted">
         {value > 0 ? value.toFixed(1) : "-"}
       </span>
     </div>

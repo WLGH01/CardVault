@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -55,7 +55,37 @@ def _extract_card_counts(card_data: dict[str, Any]) -> tuple[int, int, int]:
     return len(lore_entries), regex_count, alt_count
 
 
-def card_to_summary(card: Card) -> CardSummary:
+_THUMB_WIDTH_BUCKETS = (240, 480, 720)
+
+
+def _normalize_thumb_width(width: int) -> int:
+    for bucket in _THUMB_WIDTH_BUCKETS:
+        if width <= bucket:
+            return bucket
+    return _THUMB_WIDTH_BUCKETS[-1]
+
+
+def _cleanup_thumbs_for_rel_path(settings: Settings, rel_path: str | None) -> None:
+    if not rel_path or not settings.thumbs_dir.exists():
+        return
+    stem = Path(rel_path).stem
+    for thumb_file in settings.thumbs_dir.glob(f"{stem}_w*.*"):
+        if thumb_file.is_file():
+            thumb_file.unlink(missing_ok=True)
+
+
+def _fetch_version_counts(db: Session, card_ids: list[str]) -> dict[str, int]:
+    if not card_ids:
+        return {}
+    rows = db.execute(
+        select(CardVersion.card_id, func.count(CardVersion.id))
+        .where(CardVersion.card_id.in_(card_ids))
+        .group_by(CardVersion.card_id)
+    ).all()
+    return {str(cid): int(cnt) for cid, cnt in rows}
+
+
+def card_to_summary(card: Card, version_count: int | None = None) -> CardSummary:
     tags = [
         TagItem(
             id=ct.tag.id,
@@ -71,13 +101,22 @@ def card_to_summary(card: Card) -> CardSummary:
     )
     lore_count, regex_count, alt_count = _extract_card_counts(card.card_data or {})
     has_avatar = bool(card.avatar_path)
+    ver_token = Path(card.avatar_path).stem if card.avatar_path else ""
+    resolved_vc = (
+        version_count
+        if version_count is not None
+        else (len(card.versions) if "versions" in card.__dict__ else 1)
+    )
     return CardSummary(
         id=card.id,
         name=card.name,
         description=card.description,
         creator=card.creator,
         has_avatar=has_avatar,
-        avatar_url=f"/api/cards/{card.id}/avatar" if has_avatar else None,
+        avatar_url=f"/api/cards/{card.id}/avatar?v={ver_token}" if has_avatar else None,
+        thumb_url=(
+            f"/api/cards/{card.id}/avatar?thumb=1&w=480&v={ver_token}" if has_avatar else None
+        ),
         source_format=card.source_format,
         platform_support=card.platform_support,
         rating=card.rating,
@@ -88,7 +127,7 @@ def card_to_summary(card: Card) -> CardSummary:
         updated_at=card.updated_at,
         tags=tags,
         deployed_targets=deployed_targets,
-        version_count=len(card.versions) if card.versions is not None else 1,
+        version_count=resolved_vc,
         lorebook_count=lore_count,
         regex_count=regex_count,
         alt_greetings_count=alt_count,
@@ -220,18 +259,10 @@ def list_cards(
     page: int = 1,
     page_size: int = 40,
 ) -> CardListResponse:
-    stmt = (
-        select(Card)
-        .options(
-            selectinload(Card.card_tags).selectinload(CardTag.tag),
-            selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
-            selectinload(Card.versions),
-        )
-        .where(Card.is_deleted.is_(is_deleted))
-    )
+    filter_stmt = select(Card).where(Card.is_deleted.is_(is_deleted))
 
     if platform_support in {"sillytavern", "rphub", "both"}:
-        stmt = stmt.where(Card.platform_support == platform_support)
+        filter_stmt = filter_stmt.where(Card.platform_support == platform_support)
 
     if deployed_to in {"sillytavern", "rphub"}:
         deployed_subq = (
@@ -239,10 +270,10 @@ def list_cards(
             .join(SyncTarget, SyncTarget.id == SyncMapping.target_id)
             .where(SyncTarget.type == deployed_to)
         )
-        stmt = stmt.where(Card.id.in_(deployed_subq))
+        filter_stmt = filter_stmt.where(Card.id.in_(deployed_subq))
     elif deployed_to == "none":
         deployed_subq = select(SyncMapping.card_id)
-        stmt = stmt.where(~Card.id.in_(deployed_subq))
+        filter_stmt = filter_stmt.where(~Card.id.in_(deployed_subq))
 
     cleaned_tags = [t.strip() for t in (tags or []) if t.strip()]
     if cleaned_tags:
@@ -253,7 +284,7 @@ def list_cards(
                 .join(Tag, Tag.id == CardTag.tag_id)
                 .where(func.lower(Tag.name).in_(lowered_tags))
             )
-            stmt = stmt.where(Card.id.in_(or_subq))
+            filter_stmt = filter_stmt.where(Card.id.in_(or_subq))
         else:
             for tag_val in lowered_tags:
                 and_subq = (
@@ -261,12 +292,12 @@ def list_cards(
                     .join(Tag, Tag.id == CardTag.tag_id)
                     .where(func.lower(Tag.name) == tag_val)
                 )
-                stmt = stmt.where(Card.id.in_(and_subq))
+                filter_stmt = filter_stmt.where(Card.id.in_(and_subq))
 
     if min_rating is not None:
-        stmt = stmt.where(Card.rating >= min_rating)
+        filter_stmt = filter_stmt.where(Card.rating >= min_rating)
     if max_rating is not None:
-        stmt = stmt.where(Card.rating <= max_rating)
+        filter_stmt = filter_stmt.where(Card.rating <= max_rating)
 
     query_text = q.strip()
     if query_text:
@@ -276,7 +307,7 @@ def list_cards(
             .join(Tag, Tag.id == CardTag.tag_id)
             .where(Tag.name.ilike(like_pattern))
         )
-        stmt = stmt.where(
+        filter_stmt = filter_stmt.where(
             or_(
                 Card.name.ilike(like_pattern),
                 Card.description.ilike(like_pattern),
@@ -284,6 +315,8 @@ def list_cards(
                 Card.id.in_(tag_match_subq),
             )
         )
+
+    total = int(db.execute(select(func.count()).select_from(filter_stmt.subquery())).scalar_one())
 
     sort_col_map = {
         "updated_at": Card.updated_at,
@@ -293,15 +326,22 @@ def list_cards(
     }
     sort_col = sort_col_map.get(sort_by, Card.updated_at)
     order_expr = sort_col.asc() if sort_order == "asc" else sort_col.desc()
-    stmt = stmt.order_by(order_expr, Card.created_at.desc())
-
-    all_matching = db.execute(stmt).scalars().all()
-    total = len(all_matching)
     offset = max(page - 1, 0) * page_size
-    paged = all_matching[offset : offset + page_size]
+
+    paged_stmt = (
+        filter_stmt.options(
+            selectinload(Card.card_tags).selectinload(CardTag.tag),
+            selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
+        )
+        .order_by(order_expr, Card.created_at.desc())
+        .offset(offset)
+        .limit(page_size)
+    )
+    paged = db.execute(paged_stmt).scalars().all()
+    version_counts = _fetch_version_counts(db, [c.id for c in paged])
 
     return CardListResponse(
-        items=[card_to_summary(card) for card in paged],
+        items=[card_to_summary(card, version_count=version_counts.get(card.id, 1)) for card in paged],
         total=total,
         page=page,
         page_size=page_size,
@@ -557,8 +597,9 @@ def replace_card_avatar(
     card.updated_at = _utcnow()
     db.flush()
 
-    # Clean up old avatar only if no version snapshot references it
+    # Clean up cached thumbnails for previous avatar; remove old original file only if unused by versions
     if old_rel and old_rel != new_rel:
+        _cleanup_thumbs_for_rel_path(settings, old_rel)
         used_by_ver = db.execute(
             select(CardVersion.id).where(CardVersion.avatar_path == old_rel)
         ).first()
@@ -628,6 +669,7 @@ def _delete_avatar_files_for_card(db: Session, settings: Settings, card: Card) -
         full_path = settings.data_dir / rel_path
         if full_path.exists() and full_path.is_file():
             full_path.unlink(missing_ok=True)
+        _cleanup_thumbs_for_rel_path(settings, rel_path)
 
 
 def permanent_delete_cards(
@@ -690,3 +732,56 @@ def get_avatar_path(db: Session, settings: Settings, card_id: str) -> Path | Non
     if not full_path.exists():
         return None
     return full_path
+
+
+def get_or_create_avatar_thumb(
+    db: Session,
+    settings: Settings,
+    card_id: str,
+    width: int = 480,
+) -> tuple[Path, str] | None:
+    """Return a disk-cached WebP (or fallback JPEG) thumbnail preserving full aspect ratio."""
+    orig_path = get_avatar_path(db, settings, card_id)
+    if orig_path is None:
+        return None
+
+    bucket_w = _normalize_thumb_width(width)
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+    orig_mtime = orig_path.stat().st_mtime
+
+    webp_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.webp"
+    jpg_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.jpg"
+
+    for candidate, media_type in ((webp_path, "image/webp"), (jpg_path, "image/jpeg")):
+        if candidate.exists() and candidate.is_file():
+            try:
+                if candidate.stat().st_mtime >= orig_mtime:
+                    return candidate, media_type
+            except OSError:
+                pass
+
+    try:
+        with Image.open(orig_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            img.thumbnail((bucket_w, bucket_w * 2), Image.Resampling.LANCZOS)
+
+            tmp_webp = webp_path.with_name(f"{webp_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                img.save(tmp_webp, format="WEBP", quality=82, method=4)
+                tmp_webp.replace(webp_path)
+                return webp_path, "image/webp"
+            except Exception:
+                tmp_webp.unlink(missing_ok=True)
+                rgb_img = img.convert("RGB")
+                tmp_jpg = jpg_path.with_name(f"{jpg_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
+                try:
+                    rgb_img.save(tmp_jpg, format="JPEG", quality=84, optimize=True)
+                    tmp_jpg.replace(jpg_path)
+                    return jpg_path, "image/jpeg"
+                except Exception:
+                    tmp_jpg.unlink(missing_ok=True)
+                    return orig_path, "image/png"
+    except Exception:
+        return orig_path, "image/png"

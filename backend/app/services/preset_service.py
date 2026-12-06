@@ -59,7 +59,7 @@ def import_preset_file(
     filename: str,
     raw_bytes: bytes,
     *,
-    platform: str = "sillytavern",
+    platform: str = "both",
     category: str = "auto",
     extra_tags: list[str] | None = None,
 ) -> PresetImportResult:
@@ -80,7 +80,7 @@ def import_preset_file(
     name = str(content.get("name") or stem).strip()[:255] or stem
     description = str(content.get("description") or "")
     resolved_category = _detect_preset_category(content) if category == "auto" else category
-    resolved_platform = platform if platform in {"sillytavern", "rphub", "both"} else "sillytavern"
+    resolved_platform = platform if platform in {"sillytavern", "rphub", "both"} else "both"
     tags = []
     seen = set()
     for t in extra_tags or []:

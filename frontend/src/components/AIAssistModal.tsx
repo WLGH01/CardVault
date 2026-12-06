@@ -42,21 +42,21 @@ const QUICK_CHIPS: Record<AIScope, string[]> = {
 
 function renderUnifiedDiff(diffText: string) {
   if (!diffText.trim()) {
-    return <div className="text-xs text-slate-500">（结构化内容变更）</div>;
+    return <div className="text-xs text-ink-muted">（结构化内容变更）</div>;
   }
   const lines = diffText.split("\n");
   return (
-    <pre className="max-h-56 overflow-auto rounded-lg border border-slate-800 bg-surface-950 p-3 font-mono text-[11px] leading-relaxed">
+    <pre className="max-h-56 overflow-auto rounded-xl border border-line bg-inset p-3 font-mono text-[11px] leading-relaxed">
       {lines.map((line, i) => {
-        let cls = "text-slate-400";
+        let cls = "text-ink-secondary";
         if (line.startsWith("+++") || line.startsWith("---")) {
-          cls = "text-slate-500";
+          cls = "text-ink-faint";
         } else if (line.startsWith("@@")) {
-          cls = "text-indigo-300";
+          cls = "text-indigo-600 dark:text-indigo-300";
         } else if (line.startsWith("+")) {
-          cls = "bg-emerald-500/10 text-emerald-300";
+          cls = "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
         } else if (line.startsWith("-")) {
-          cls = "bg-rose-500/10 text-rose-300";
+          cls = "bg-rose-500/15 text-rose-700 dark:text-rose-300";
         }
         return (
           <div key={i} className={cls}>
@@ -194,11 +194,11 @@ export function AIAssistModal({
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs text-slate-400">AI 服务通道</label>
+              <label className="mb-1 block text-xs text-ink-muted">AI 服务通道</label>
               <select
                 value={configId}
                 onChange={(e) => setConfigId(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               >
                 {configs.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -208,11 +208,11 @@ export function AIAssistModal({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-slate-400">修改范围</label>
+              <label className="mb-1 block text-xs text-ink-muted">修改范围</label>
               <select
                 value={scope}
                 onChange={(e) => setScope(e.target.value as AIScope)}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               >
                 <option value="overview">角色设定 / 概览与开场白</option>
                 <option value="lorebook">内嵌世界书 (Lorebook)</option>
@@ -223,8 +223,8 @@ export function AIAssistModal({
           </div>
 
           {activeConfig && activeConfig.global_prompts.length > 0 && (
-            <div className="rounded-xl border border-slate-800 bg-surface-950/70 p-3.5 space-y-2">
-              <div className="text-xs font-semibold text-slate-300">
+            <div className="space-y-2 rounded-xl border border-line bg-inset p-3.5">
+              <div className="text-xs font-semibold text-ink-secondary">
                 注入全局提示词（来自当前 AI 配置）
               </div>
               <div className="flex flex-wrap gap-2">
@@ -235,8 +235,8 @@ export function AIAssistModal({
                       key={p.id}
                       className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
                         checked
-                          ? "border-indigo-500 bg-indigo-500/20 text-indigo-200"
-                          : "border-slate-800 bg-surface-900 text-slate-400"
+                          ? "border-indigo-500 bg-indigo-500/15 font-medium text-indigo-700 dark:text-indigo-200"
+                          : "border-line bg-panel text-ink-muted"
                       }`}
                     >
                       <input
@@ -255,25 +255,25 @@ export function AIAssistModal({
 
           <div>
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-              <span className="text-xs text-slate-400">快捷指令:</span>
+              <span className="text-xs text-ink-muted">快捷指令:</span>
               {QUICK_CHIPS[scope].map((chip) => (
                 <button
                   key={chip}
                   type="button"
                   onClick={() => setInstruction(chip)}
-                  className="rounded-lg border border-slate-700 bg-surface-800 px-2.5 py-1 text-[11px] text-slate-300 hover:border-indigo-500 hover:text-white"
+                  className="rounded-lg border border-line bg-panel-subtle px-2.5 py-1 text-[11px] text-ink-secondary transition-colors hover:border-indigo-500 hover:text-ink"
                 >
                   {chip}
                 </button>
               ))}
             </div>
-            <label className="mb-1 block text-xs text-slate-400">输入改卡指令</label>
+            <label className="mb-1 block text-xs text-ink-muted">输入改卡指令</label>
             <textarea
               rows={5}
               value={instruction}
               onChange={(e) => setInstruction(e.target.value)}
               placeholder="描述你希望 AI 如何优化设定、扩写世界书条目或生成正则脚本..."
-              className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-xl border border-line-strong bg-inset p-3 text-sm text-ink focus:border-indigo-500 focus:outline-none"
             />
           </div>
 
@@ -293,9 +293,9 @@ export function AIAssistModal({
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-4 space-y-1.5">
+          <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50 p-4 dark:border-indigo-500/30 dark:bg-indigo-950/25">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-indigo-200">
+              <span className="text-sm font-semibold text-indigo-800 dark:text-indigo-200">
                 AI 修改摘要：{assistResult.summary}
               </span>
               <Badge tone="indigo">
@@ -303,7 +303,7 @@ export function AIAssistModal({
               </Badge>
             </div>
             {assistResult.applied_prompts.length > 0 && (
-              <div className="text-[11px] text-slate-400">
+              <div className="text-[11px] text-ink-muted">
                 已注入全局提示词：{assistResult.applied_prompts.join("、")}
               </div>
             )}
@@ -311,7 +311,7 @@ export function AIAssistModal({
 
           <div className="max-h-[45vh] space-y-4 overflow-y-auto pr-1">
             {assistResult.diffs.length === 0 ? (
-              <div className="py-8 text-center text-sm text-slate-400">
+              <div className="py-8 text-center text-sm text-ink-muted">
                 没有可应用的字段差异。
               </div>
             ) : (
@@ -320,14 +320,14 @@ export function AIAssistModal({
                 return (
                   <div
                     key={d.field}
-                    className={`rounded-xl border p-3.5 space-y-2 ${
+                    className={`space-y-2 rounded-xl border p-3.5 ${
                       checked
-                        ? "border-emerald-500/40 bg-surface-950/80"
-                        : "border-slate-800 bg-surface-950/40 opacity-60"
+                        ? "border-emerald-400/50 bg-panel"
+                        : "border-line bg-inset opacity-60"
                     }`}
                   >
                     <label className="flex cursor-pointer items-center justify-between">
-                      <span className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <span className="flex items-center gap-2 text-xs font-semibold text-ink">
                         <input
                           type="checkbox"
                           checked={checked}
@@ -336,7 +336,7 @@ export function AIAssistModal({
                         />
                         {d.label}
                       </span>
-                      <span className="font-mono text-[11px] text-slate-500">{d.field}</span>
+                      <span className="font-mono text-[11px] text-ink-muted">{d.field}</span>
                     </label>
                     {renderUnifiedDiff(d.unified_diff)}
                   </div>
@@ -345,8 +345,8 @@ export function AIAssistModal({
             )}
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs text-emerald-200">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/20 dark:text-emerald-200">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             确认应用时，系统将先自动创建一条「AI 修改前自动快照」，再把勾选的修改写入角色卡。
           </div>
 

@@ -225,6 +225,19 @@ export function EditorPage() {
     void loadAll();
   }, [cardId]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (!saving && form) {
+          void handleSave(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   const updateForm = (patch: Partial<EditorFormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
     setDirty(true);
@@ -407,7 +420,7 @@ export function EditorPage() {
 
   if (loading || !card || !form) {
     return (
-      <div className="flex h-64 items-center justify-center text-sm text-slate-400">
+      <div className="flex h-64 items-center justify-center text-sm text-ink-muted">
         正在加载深度编辑器...
       </div>
     );
@@ -416,15 +429,15 @@ export function EditorPage() {
   return (
     <div className="space-y-6">
       {/* 顶部操作栏 */}
-      <div className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-surface-900/95 px-5 py-3.5 backdrop-blur-md">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="cv-card-elevated sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel/95 px-5 py-3.5 backdrop-blur-md">
+        <div className="flex min-w-0 items-center gap-3">
           <Button variant="ghost" size="sm" onClick={() => navigate("/vault")}>
             <ArrowLeft className="h-4 w-4" />
             返回仓库
           </Button>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h1 className="truncate text-lg font-bold text-white">{form.name || card.name}</h1>
+              <h1 className="truncate text-lg font-bold text-ink">{form.name || card.name}</h1>
               <Badge tone="neutral">{card.source_format.toUpperCase()}</Badge>
               {dirty && <Badge tone="amber">未保存修改</Badge>}
             </div>
@@ -435,21 +448,21 @@ export function EditorPage() {
           <Button
             variant="secondary"
             onClick={() => setAiModalOpen(true)}
-            className="border-indigo-500/40 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
+            className="border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
           >
-            <Sparkles className="h-4 w-4 text-indigo-300" />
+            <Sparkles className="h-4 w-4 text-indigo-500 dark:text-indigo-300" />
             AI 改卡助手
           </Button>
           <a
             href={`/api/cards/${card.id}/export?format=png`}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-700"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-panel-subtle px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-panel hover:text-ink"
           >
             <Download className="h-3.5 w-3.5" />
             导出 PNG
           </a>
           <a
             href={`/api/cards/${card.id}/export?format=json`}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-700"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-panel-subtle px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-panel hover:text-ink"
           >
             <FileCode2 className="h-3.5 w-3.5" />
             导出 JSON
@@ -478,7 +491,7 @@ export function EditorPage() {
       </div>
 
       {/* 分页签 */}
-      <div className="flex flex-wrap gap-2 rounded-2xl border border-slate-800 bg-surface-900 p-1.5 text-sm">
+      <div className="cv-card-elevated flex flex-wrap gap-2 rounded-2xl border border-line bg-panel p-1.5 text-sm">
         {[
           { key: "overview" as const, label: "概览与基础设定", icon: UserSquare2 },
           {
@@ -506,7 +519,7 @@ export function EditorPage() {
               className={`flex items-center gap-2 rounded-xl px-4 py-2 font-medium transition-colors ${
                 active
                   ? "bg-indigo-600 text-white"
-                  : "text-slate-400 hover:bg-surface-800 hover:text-slate-200"
+                  : "text-ink-muted hover:bg-panel-subtle hover:text-ink"
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -518,23 +531,31 @@ export function EditorPage() {
 
       {/* Tab 1: 概览与基础设定 */}
       {tab === "overview" && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[260px_1fr]">
           {/* 头像侧栏 */}
-          <div className="space-y-4 rounded-2xl border border-slate-800 bg-surface-900 p-4">
-            <div className="overflow-hidden rounded-xl border border-slate-700 bg-surface-950">
+          <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-4">
+            <div className="relative flex aspect-[2/3] items-center justify-center overflow-hidden rounded-xl border border-line bg-slate-900">
               {card.avatar_url ? (
-                <img
-                  src={`${card.avatar_url}${avatarBust ? `?t=${avatarBust}` : ""}`}
-                  alt={form.name}
-                  className="aspect-[3/4] w-full object-cover"
-                />
+                <>
+                  <img
+                    src={`${card.avatar_url}${avatarBust ? `&t=${avatarBust}` : ""}`}
+                    alt=""
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-xl"
+                  />
+                  <img
+                    src={`${card.avatar_url}${avatarBust ? `&t=${avatarBust}` : ""}`}
+                    alt={form.name}
+                    className="relative z-[1] h-full w-full object-contain"
+                  />
+                </>
               ) : (
-                <div className="flex aspect-[3/4] w-full items-center justify-center text-slate-500">
+                <div className="flex h-full w-full items-center justify-center text-slate-400">
                   <UserSquare2 className="h-12 w-12" />
                 </div>
               )}
             </div>
-            <label className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700 bg-surface-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-surface-700">
+            <label className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-line-strong bg-panel-subtle px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-panel hover:text-ink">
               <Camera className="h-4 w-4" />
               更换角色头像
               <input
@@ -546,13 +567,13 @@ export function EditorPage() {
             </label>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">平台支持</label>
+              <label className="mb-1 block text-xs text-ink-muted">平台支持</label>
               <select
                 value={form.platform_support}
                 onChange={(e) =>
                   updateForm({ platform_support: e.target.value as PlatformSupport })
                 }
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               >
                 <option value="both">双端通用</option>
                 <option value="sillytavern">仅酒馆</option>
@@ -561,8 +582,8 @@ export function EditorPage() {
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">评分</label>
-              <div className="flex h-10 items-center rounded-xl border border-slate-700 bg-surface-950 px-3">
+              <label className="mb-1 block text-xs text-ink-muted">评分</label>
+              <div className="flex h-10 items-center rounded-xl border border-line-strong bg-inset px-3">
                 <StarRating
                   size="md"
                   value={form.rating}
@@ -573,89 +594,89 @@ export function EditorPage() {
           </div>
 
           {/* 设定字段 */}
-          <div className="space-y-4 rounded-2xl border border-slate-800 bg-surface-900 p-6">
+          <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">角色名称 *</label>
+                <label className="mb-1 block text-xs text-ink-muted">角色名称 *</label>
                 <input
                   value={form.name}
                   onChange={(e) => updateForm({ name: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">作者 (Creator)</label>
+                <label className="mb-1 block text-xs text-ink-muted">作者 (Creator)</label>
                 <input
                   value={form.creator}
                   onChange={(e) => updateForm({ creator: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">卡片版本号</label>
+                <label className="mb-1 block text-xs text-ink-muted">卡片版本号</label>
                 <input
                   value={form.character_version}
                   onChange={(e) => updateForm({ character_version: e.target.value })}
                   placeholder="例如 1.0.0"
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">标签（逗号分隔）</label>
+              <label className="mb-1 block text-xs text-ink-muted">标签（逗号分隔）</label>
               <input
                 value={form.tagsInput}
                 onChange={(e) => updateForm({ tagsInput: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">角色描述 (Description)</label>
+              <label className="mb-1 block text-xs text-ink-muted">角色描述 (Description)</label>
               <textarea
                 rows={6}
                 value={form.description}
                 onChange={(e) => updateForm({ description: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset p-3 text-sm text-ink"
               />
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">性格 (Personality)</label>
+                <label className="mb-1 block text-xs text-ink-muted">性格 (Personality)</label>
                 <textarea
                   rows={4}
                   value={form.personality}
                   onChange={(e) => updateForm({ personality: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset p-3 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">场景 (Scenario)</label>
+                <label className="mb-1 block text-xs text-ink-muted">场景 (Scenario)</label>
                 <textarea
                   rows={4}
                   value={form.scenario}
                   onChange={(e) => updateForm({ scenario: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset p-3 text-sm text-ink"
                 />
               </div>
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">主开场白 (First Message)</label>
+              <label className="mb-1 block text-xs text-ink-muted">主开场白 (First Message)</label>
               <textarea
                 rows={5}
                 value={form.first_mes}
                 onChange={(e) => updateForm({ first_mes: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset p-3 text-sm text-ink"
               />
             </div>
 
             {/* 备用开场白 */}
-            <div className="space-y-2 rounded-xl border border-slate-800 bg-surface-950/60 p-4">
+            <div className="space-y-2 rounded-xl border border-line bg-inset p-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-300">
+                <span className="text-xs font-semibold text-ink-secondary">
                   备用开场白 ({form.alternate_greetings.length})
                 </span>
                 <Button
@@ -672,21 +693,21 @@ export function EditorPage() {
                 </Button>
               </div>
               {form.alternate_greetings.map((greeting, idx) => (
-                <div key={idx} className="space-y-1.5 rounded-xl border border-slate-800 bg-surface-900 p-3">
-                  <div className="flex items-center justify-between text-xs text-slate-400">
+                <div key={idx} className="space-y-1.5 rounded-xl border border-line bg-panel p-3">
+                  <div className="flex items-center justify-between text-xs text-ink-muted">
                     <span>备用开场白 #{idx + 1}</span>
                     <div className="flex items-center gap-1">
                       <button
                         onClick={() => moveGreeting(idx, -1)}
                         disabled={idx === 0}
-                        className="rounded p-1 hover:bg-surface-800 disabled:opacity-30"
+                        className="rounded p-1 hover:bg-panel-subtle disabled:opacity-30"
                       >
                         <ArrowUp className="h-3.5 w-3.5" />
                       </button>
                       <button
                         onClick={() => moveGreeting(idx, 1)}
                         disabled={idx === form.alternate_greetings.length - 1}
-                        className="rounded p-1 hover:bg-surface-800 disabled:opacity-30"
+                        className="rounded p-1 hover:bg-panel-subtle disabled:opacity-30"
                       >
                         <ArrowDown className="h-3.5 w-3.5" />
                       </button>
@@ -698,7 +719,7 @@ export function EditorPage() {
                             ),
                           })
                         }
-                        className="rounded p-1 text-rose-400 hover:bg-surface-800"
+                        className="rounded p-1 text-rose-500 hover:bg-panel-subtle dark:text-rose-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -712,34 +733,34 @@ export function EditorPage() {
                       next[idx] = e.target.value;
                       updateForm({ alternate_greetings: next });
                     }}
-                    className="w-full rounded-lg border border-slate-700 bg-surface-950 p-2.5 text-xs text-slate-100"
+                    className="w-full rounded-lg border border-line-strong bg-inset p-2.5 text-xs text-ink"
                   />
                 </div>
               ))}
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">对话示例 (Message Example)</label>
+              <label className="mb-1 block text-xs text-ink-muted">对话示例 (Message Example)</label>
               <textarea
                 rows={4}
                 value={form.mes_example}
                 onChange={(e) => updateForm({ mes_example: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 font-mono text-xs text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset p-3 font-mono text-xs text-ink"
               />
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">系统提示词 (System Prompt)</label>
+                <label className="mb-1 block text-xs text-ink-muted">系统提示词 (System Prompt)</label>
                 <textarea
                   rows={3}
                   value={form.system_prompt}
                   onChange={(e) => updateForm({ system_prompt: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-xs text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset p-3 text-xs text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">
+                <label className="mb-1 block text-xs text-ink-muted">
                   历史后指令 (Post History Instructions)
                 </label>
                 <textarea
@@ -748,18 +769,18 @@ export function EditorPage() {
                   onChange={(e) =>
                     updateForm({ post_history_instructions: e.target.value })
                   }
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-xs text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset p-3 text-xs text-ink"
                 />
               </div>
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">作者备注 (Creator Notes)</label>
+              <label className="mb-1 block text-xs text-ink-muted">作者备注 (Creator Notes)</label>
               <textarea
                 rows={3}
                 value={form.creator_notes}
                 onChange={(e) => updateForm({ creator_notes: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-xs text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset p-3 text-xs text-ink"
               />
             </div>
           </div>
@@ -769,9 +790,9 @@ export function EditorPage() {
       {/* Tab 2: 内嵌世界书 */}
       {tab === "lorebook" && (
         <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-800 bg-surface-900 p-5 sm:grid-cols-4">
+          <div className="cv-card-elevated grid grid-cols-1 gap-4 rounded-2xl border border-line bg-panel p-5 sm:grid-cols-4">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs text-slate-400">世界书名称</label>
+              <label className="mb-1 block text-xs text-ink-muted">世界书名称</label>
               <input
                 value={form.character_book.name ?? ""}
                 onChange={(e) =>
@@ -780,11 +801,11 @@ export function EditorPage() {
                   })
                 }
                 placeholder="例如 艾泽拉斯设定集"
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-slate-400">扫描深度 (Scan Depth)</label>
+              <label className="mb-1 block text-xs text-ink-muted">扫描深度 (Scan Depth)</label>
               <input
                 type="number"
                 value={form.character_book.scan_depth ?? 4}
@@ -796,11 +817,11 @@ export function EditorPage() {
                     },
                   })
                 }
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-slate-400">Token 预算</label>
+              <label className="mb-1 block text-xs text-ink-muted">Token 预算</label>
               <input
                 type="number"
                 value={form.character_book.token_budget ?? 500}
@@ -812,13 +833,13 @@ export function EditorPage() {
                     },
                   })
                 }
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               />
             </div>
           </div>
 
           <div className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-white">
+            <span className="text-sm font-semibold text-ink">
               世界书条目 ({form.character_book.entries.length})
             </span>
             <Button
@@ -853,7 +874,7 @@ export function EditorPage() {
           </div>
 
           {form.character_book.entries.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-800 bg-surface-900/40 py-14 text-center text-sm text-slate-500">
+            <div className="rounded-2xl border border-dashed border-line-strong bg-panel/60 py-14 text-center text-sm text-ink-muted">
               当前角色卡暂无内嵌世界书条目，点击右上角添加。
             </div>
           ) : (
@@ -863,13 +884,13 @@ export function EditorPage() {
                 return (
                   <div
                     key={`${entry.id ?? idx}-${idx}`}
-                    className="rounded-2xl border border-slate-800 bg-surface-900 overflow-hidden"
+                    className="cv-card-elevated overflow-hidden rounded-2xl border border-line bg-panel"
                   >
                     <div
                       onClick={() => setExpandedLoreIdx(isOpen ? null : idx)}
-                      className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 hover:bg-surface-800/50"
+                      className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 hover:bg-panel-subtle/60"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex min-w-0 items-center gap-3">
                         <input
                           type="checkbox"
                           checked={entry.enabled !== false}
@@ -879,7 +900,7 @@ export function EditorPage() {
                           }
                           className="h-4 w-4 accent-indigo-500"
                         />
-                        <span className="truncate text-sm font-medium text-white">
+                        <span className="truncate text-sm font-medium text-ink">
                           {entry.comment || `条目 #${idx + 1}`}
                         </span>
                         {entry.constant ? (
@@ -898,14 +919,14 @@ export function EditorPage() {
                         <button
                           onClick={() => moveLoreEntry(idx, -1)}
                           disabled={idx === 0}
-                          className="rounded p-1 text-slate-400 hover:bg-surface-800 disabled:opacity-30"
+                          className="rounded p-1 text-ink-muted hover:bg-panel-subtle disabled:opacity-30"
                         >
                           <ArrowUp className="h-4 w-4" />
                         </button>
                         <button
                           onClick={() => moveLoreEntry(idx, 1)}
                           disabled={idx === form.character_book.entries.length - 1}
-                          className="rounded p-1 text-slate-400 hover:bg-surface-800 disabled:opacity-30"
+                          className="rounded p-1 text-ink-muted hover:bg-panel-subtle disabled:opacity-30"
                         >
                           <ArrowDown className="h-4 w-4" />
                         </button>
@@ -918,7 +939,7 @@ export function EditorPage() {
                               },
                             })
                           }
-                          className="rounded p-1 text-rose-400 hover:bg-surface-800"
+                          className="rounded p-1 text-rose-500 hover:bg-panel-subtle dark:text-rose-400"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -926,10 +947,10 @@ export function EditorPage() {
                     </div>
 
                     {isOpen && (
-                      <div className="space-y-3 border-t border-slate-800 bg-surface-950/60 p-4">
+                      <div className="space-y-3 border-t border-line bg-inset p-4">
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                           <div>
-                            <label className="mb-1 block text-xs text-slate-400">
+                            <label className="mb-1 block text-xs text-ink-muted">
                               条目标题 / 备注
                             </label>
                             <input
@@ -937,11 +958,11 @@ export function EditorPage() {
                               onChange={(e) =>
                                 updateLoreEntry(idx, { comment: e.target.value })
                               }
-                              className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-1.5 text-xs text-slate-100"
+                              className="w-full rounded-xl border border-line-strong bg-panel px-3 py-1.5 text-xs text-ink"
                             />
                           </div>
                           <div>
-                            <label className="mb-1 block text-xs text-slate-400">
+                            <label className="mb-1 block text-xs text-ink-muted">
                               主关键词（逗号分隔）
                             </label>
                             <input
@@ -954,11 +975,11 @@ export function EditorPage() {
                                     .filter(Boolean),
                                 })
                               }
-                              className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-1.5 text-xs text-slate-100"
+                              className="w-full rounded-xl border border-line-strong bg-panel px-3 py-1.5 text-xs text-ink"
                             />
                           </div>
                           <div>
-                            <label className="mb-1 block text-xs text-slate-400">
+                            <label className="mb-1 block text-xs text-ink-muted">
                               次关键词（逗号分隔）
                             </label>
                             <input
@@ -971,12 +992,12 @@ export function EditorPage() {
                                     .filter(Boolean),
                                 })
                               }
-                              className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-1.5 text-xs text-slate-100"
+                              className="w-full rounded-xl border border-line-strong bg-panel px-3 py-1.5 text-xs text-ink"
                             />
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+                        <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
                           <label className="flex items-center gap-1.5">
                             <input
                               type="checkbox"
@@ -1000,20 +1021,20 @@ export function EditorPage() {
                             选择性匹配 (Selective)
                           </label>
                           <div className="flex items-center gap-2">
-                            <span className="text-slate-400">插入位置:</span>
+                            <span className="text-ink-muted">插入位置:</span>
                             <select
                               value={entry.position ?? "before_char"}
                               onChange={(e) =>
                                 updateLoreEntry(idx, { position: e.target.value })
                               }
-                              className="rounded-lg border border-slate-700 bg-surface-950 px-2 py-1 text-xs"
+                              className="rounded-lg border border-line-strong bg-panel px-2 py-1 text-xs text-ink"
                             >
                               <option value="before_char">角色定义前</option>
                               <option value="after_char">角色定义后</option>
                             </select>
                           </div>
                           <div className="flex items-center gap-2">
-                            <span className="text-slate-400">优先级:</span>
+                            <span className="text-ink-muted">优先级:</span>
                             <input
                               type="number"
                               value={entry.insertion_order ?? 100}
@@ -1022,20 +1043,20 @@ export function EditorPage() {
                                   insertion_order: Number(e.target.value),
                                 })
                               }
-                              className="w-20 rounded-lg border border-slate-700 bg-surface-950 px-2 py-1 text-xs"
+                              className="w-20 rounded-lg border border-line-strong bg-panel px-2 py-1 text-xs text-ink"
                             />
                           </div>
                         </div>
 
                         <div>
-                          <label className="mb-1 block text-xs text-slate-400">条目内容</label>
+                          <label className="mb-1 block text-xs text-ink-muted">条目内容</label>
                           <textarea
                             rows={4}
                             value={entry.content}
                             onChange={(e) =>
                               updateLoreEntry(idx, { content: e.target.value })
                             }
-                            className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 text-xs text-slate-100"
+                            className="w-full rounded-xl border border-line-strong bg-panel p-3 text-xs text-ink"
                           />
                         </div>
                       </div>
@@ -1052,7 +1073,7 @@ export function EditorPage() {
       {tab === "regex" && (
         <div className="space-y-6">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-white">
+            <span className="text-sm font-semibold text-ink">
               绑定正则规则 ({form.regex_scripts.length})
             </span>
             <Button
@@ -1083,7 +1104,7 @@ export function EditorPage() {
           </div>
 
           {form.regex_scripts.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-800 bg-surface-900/40 py-14 text-center text-sm text-slate-500">
+            <div className="rounded-2xl border border-dashed border-line-strong bg-panel/60 py-14 text-center text-sm text-ink-muted">
               当前角色卡暂无绑定正则规则，点击右上角添加。
             </div>
           ) : (
@@ -1100,11 +1121,11 @@ export function EditorPage() {
                 return (
                   <div
                     key={rule.id}
-                    className="space-y-3 rounded-2xl border border-slate-800 bg-surface-900 p-4"
+                    className="cv-card-elevated space-y-3 rounded-2xl border border-line bg-panel p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-3">
-                        <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <label className="flex items-center gap-1.5 text-xs text-ink-secondary">
                           <input
                             type="checkbox"
                             checked={!rule.disabled}
@@ -1120,7 +1141,7 @@ export function EditorPage() {
                           onChange={(e) =>
                             updateRegexScript(idx, { scriptName: e.target.value })
                           }
-                          className="rounded-lg border border-slate-700 bg-surface-950 px-3 py-1 text-sm font-medium text-white"
+                          className="rounded-lg border border-line-strong bg-inset px-3 py-1 text-sm font-medium text-ink"
                         />
                       </div>
 
@@ -1128,14 +1149,14 @@ export function EditorPage() {
                         <button
                           onClick={() => moveRegexScript(idx, -1)}
                           disabled={idx === 0}
-                          className="rounded p-1 text-slate-400 hover:bg-surface-800 disabled:opacity-30"
+                          className="rounded p-1 text-ink-muted hover:bg-panel-subtle disabled:opacity-30"
                         >
                           <ArrowUp className="h-4 w-4" />
                         </button>
                         <button
                           onClick={() => moveRegexScript(idx, 1)}
                           disabled={idx === form.regex_scripts.length - 1}
-                          className="rounded p-1 text-slate-400 hover:bg-surface-800 disabled:opacity-30"
+                          className="rounded p-1 text-ink-muted hover:bg-panel-subtle disabled:opacity-30"
                         >
                           <ArrowDown className="h-4 w-4" />
                         </button>
@@ -1145,7 +1166,7 @@ export function EditorPage() {
                               regex_scripts: form.regex_scripts.filter((_, i) => i !== idx),
                             })
                           }
-                          className="rounded p-1 text-rose-400 hover:bg-surface-800"
+                          className="rounded p-1 text-rose-500 hover:bg-panel-subtle dark:text-rose-400"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -1154,7 +1175,7 @@ export function EditorPage() {
 
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       <div>
-                        <label className="mb-1 block text-xs text-slate-400">
+                        <label className="mb-1 block text-xs text-ink-muted">
                           匹配正则 (Find Regex)
                         </label>
                         <input
@@ -1163,11 +1184,11 @@ export function EditorPage() {
                             updateRegexScript(idx, { findRegex: e.target.value })
                           }
                           placeholder="/<thought>[\s\S]*?<\/thought>/g"
-                          className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 font-mono text-xs text-slate-100"
+                          className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 font-mono text-xs text-ink"
                         />
                       </div>
                       <div>
-                        <label className="mb-1 block text-xs text-slate-400">
+                        <label className="mb-1 block text-xs text-ink-muted">
                           替换为 (Replace With)
                         </label>
                         <input
@@ -1175,13 +1196,13 @@ export function EditorPage() {
                           onChange={(e) =>
                             updateRegexScript(idx, { replaceString: e.target.value })
                           }
-                          className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 font-mono text-xs text-slate-100"
+                          className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 font-mono text-xs text-ink"
                         />
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
-                      <span className="text-slate-400">作用范围:</span>
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
+                      <span className="text-ink-muted">作用范围:</span>
                       {[
                         { code: 1, label: "用户输入" },
                         { code: 2, label: "AI 输出" },
@@ -1198,7 +1219,7 @@ export function EditorPage() {
                           {p.label}
                         </label>
                       ))}
-                      <span className="text-slate-600">|</span>
+                      <span className="text-line-strong">|</span>
                       <label className="flex items-center gap-1.5">
                         <input
                           type="checkbox"
@@ -1229,27 +1250,27 @@ export function EditorPage() {
           )}
 
           {/* 实时测试区 */}
-          <div className="rounded-2xl border border-slate-800 bg-surface-900 p-5">
-            <h3 className="mb-3 text-sm font-semibold text-white">正则实时预览测试台</h3>
+          <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-5">
+            <h3 className="mb-3 text-sm font-semibold text-ink">正则实时预览测试台</h3>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">输入测试文本</label>
+                <label className="mb-1 block text-xs text-ink-muted">输入测试文本</label>
                 <textarea
                   rows={4}
                   value={regexSample}
                   onChange={(e) => setRegexSample(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 font-mono text-xs text-slate-200"
+                  className="w-full rounded-xl border border-line-strong bg-inset p-3 font-mono text-xs text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">
+                <label className="mb-1 block text-xs text-ink-muted">
                   按当前已启用规则依次替换结果
                 </label>
                 <textarea
                   rows={4}
                   readOnly
                   value={regexTestOutput}
-                  className="w-full rounded-xl border border-slate-800 bg-surface-950/70 p-3 font-mono text-xs text-emerald-300"
+                  className="w-full rounded-xl border border-line bg-inset p-3 font-mono text-xs text-emerald-700 dark:text-emerald-300"
                 />
               </div>
             </div>
@@ -1261,7 +1282,7 @@ export function EditorPage() {
       {tab === "versions" && (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-ink-muted">
               回退到任意历史版本前，系统都会自动为当前最新状态创建一个保护性快照。
             </p>
             <Button
@@ -1282,27 +1303,27 @@ export function EditorPage() {
             {versions.map((v) => (
               <div
                 key={v.id}
-                className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-surface-900 p-4"
+                className="cv-card-elevated flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-panel p-4"
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex min-w-0 items-center gap-3">
                   {v.avatar_url ? (
                     <img
                       src={v.avatar_url}
                       alt={`v${v.version_number}`}
-                      className="h-12 w-10 rounded-lg object-cover border border-slate-700"
+                      className="h-12 w-10 rounded-lg border border-line object-cover"
                     />
                   ) : (
-                    <div className="flex h-12 w-10 items-center justify-center rounded-lg bg-surface-800 text-slate-500">
+                    <div className="flex h-12 w-10 items-center justify-center rounded-lg bg-panel-subtle text-ink-muted">
                       <UserSquare2 className="h-5 w-5" />
                     </div>
                   )}
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <Badge tone="indigo">v{v.version_number}</Badge>
-                      <span className="truncate font-semibold text-white">{v.name}</span>
-                      <span className="text-xs text-slate-400">· {v.note}</span>
+                      <span className="truncate font-semibold text-ink">{v.name}</span>
+                      <span className="text-xs text-ink-muted">· {v.note}</span>
                     </div>
-                    <div className="mt-1 text-xs text-slate-500">
+                    <div className="mt-1 text-xs text-ink-faint">
                       创建于 {formatDateTime(v.created_at)} · 世界书 {v.lorebook_count} · 正则{" "}
                       {v.regex_count}
                     </div>
@@ -1333,7 +1354,7 @@ export function EditorPage() {
                     onClick={() => void handleDeleteVersion(v)}
                     title={versions.length <= 1 ? "保留至少 1 个版本快照" : "删除快照"}
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                    <Trash2 className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />
                   </Button>
                 </div>
               </div>
@@ -1351,12 +1372,12 @@ export function EditorPage() {
       >
         <div className="space-y-4">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">版本备注（可选）</label>
+            <label className="mb-1 block text-xs text-ink-muted">版本备注（可选）</label>
             <input
               value={snapshotNote}
               onChange={(e) => setSnapshotNote(e.target.value)}
               placeholder="例如：扩写世界书第2章、调整开场白语气"
-              className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+              className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
             />
           </div>
           <div className="flex justify-end gap-2">
@@ -1379,7 +1400,7 @@ export function EditorPage() {
         maxWidth="max-w-3xl"
       >
         {previewVersion && (
-          <pre className="max-h-[60vh] overflow-auto rounded-xl border border-slate-800 bg-surface-950 p-4 font-mono text-xs text-slate-300">
+          <pre className="max-h-[60vh] overflow-auto rounded-xl border border-line bg-inset p-4 font-mono text-xs text-ink-secondary">
             {JSON.stringify(previewVersion.snapshot_data, null, 2)}
           </pre>
         )}

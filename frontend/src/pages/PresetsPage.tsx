@@ -1,25 +1,54 @@
-import { useEffect, useState, type DragEvent } from "react";
-import { Download, Eye, Plus, Search, Sliders, Trash2, Upload } from "lucide-react";
+import { useCallback, useEffect, useState, type DragEvent } from "react";
+import {
+  CheckSquare,
+  Download,
+  Eye,
+  Plus,
+  Search,
+  Sliders,
+  Square,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from "lucide-react";
 import { api, formatBytes, formatDateTime } from "@/api/client";
-import type { PlatformSupport, PresetDetail, PresetSummary } from "@/types";
-import { Badge, platformLabel } from "@/components/ui/Badge";
+import type { PresetDetail, PresetSummary } from "@/types";
+import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { useToast } from "@/components/ui/Toast";
+import { useDebounce } from "@/hooks/useDebounce";
+
+const CATEGORY_TABS = [
+  { value: "all", label: "全部分类" },
+  { value: "chat", label: "对话参数 (Chat)" },
+  { value: "instruct", label: "Instruct 模板" },
+  { value: "context", label: "Context 模板" },
+  { value: "sysprompt", label: "系统提示词" },
+  { value: "other", label: "其他" },
+];
+
+const CATEGORY_LABELS: Record<string, string> = {
+  chat: "对话参数",
+  instruct: "Instruct",
+  context: "Context",
+  sysprompt: "系统提示词",
+  other: "其他",
+};
 
 export function PresetsPage() {
   const [presets, setPresets] = useState<PresetSummary[]>([]);
-  const [platform, setPlatform] = useState("all");
   const [category, setCategory] = useState("all");
   const [q, setQ] = useState("");
+  const debouncedQ = useDebounce(q, 250);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  // Import modal
+  // Import modal (universal presets)
   const [importOpen, setImportOpen] = useState(false);
   const [importFiles, setImportFiles] = useState<File[]>([]);
-  const [importPlatform, setImportPlatform] = useState<PlatformSupport>("sillytavern");
   const [importCategory, setImportCategory] = useState("auto");
   const [importTags, setImportTags] = useState("");
   const [importing, setImporting] = useState(false);
@@ -27,7 +56,6 @@ export function PresetsPage() {
   // Detail / edit modal
   const [detail, setDetail] = useState<PresetDetail | null>(null);
   const [editName, setEditName] = useState("");
-  const [editPlatform, setEditPlatform] = useState<PlatformSupport>("sillytavern");
   const [editCategory, setEditCategory] = useState("chat");
   const [editDesc, setEditDesc] = useState("");
   const [editTags, setEditTags] = useState("");
@@ -41,10 +69,10 @@ export function PresetsPage() {
 
   const { notify } = useToast();
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.listPresets({ platform, category, q });
+      const res = await api.listPresets({ category, q: debouncedQ });
       setPresets(res.items);
       setSelected(new Set());
     } catch (err) {
@@ -52,18 +80,17 @@ export function PresetsPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [category, debouncedQ, notify]);
 
   useEffect(() => {
     void load();
-  }, [platform, category]);
+  }, [load]);
 
   const handleOpenDetail = async (id: string) => {
     try {
       const full = await api.getPreset(id);
       setDetail(full);
       setEditName(full.name);
-      setEditPlatform(full.platform);
       setEditCategory(full.category);
       setEditDesc(full.description);
       setEditTags(full.tags.join(", "));
@@ -80,12 +107,14 @@ export function PresetsPage() {
     try {
       const res = await api.importPresets(
         importFiles,
-        importPlatform,
+        "both",
         importCategory,
         importTags,
       );
       if (res.imported_count > 0) {
-        notify(`成功导入 ${res.imported_count} 个预设${res.failed_count > 0 ? `，失败 ${res.failed_count} 个` : ""}`);
+        notify(
+          `成功导入 ${res.imported_count} 个通用预设${res.failed_count > 0 ? `，失败 ${res.failed_count} 个` : ""}`,
+        );
       } else {
         notify("所有预设导入失败，请检查 JSON 格式", "error");
       }
@@ -97,6 +126,16 @@ export function PresetsPage() {
       notify(err instanceof Error ? err.message : "导入失败", "error");
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleFormatJson = () => {
+    try {
+      const parsed = JSON.parse(editJson);
+      setEditJson(JSON.stringify(parsed, null, 2));
+      setJsonError(null);
+    } catch (err) {
+      setJsonError(err instanceof Error ? err.message : "JSON 语法错误");
     }
   };
 
@@ -120,7 +159,6 @@ export function PresetsPage() {
     try {
       const updated = await api.updatePreset(detail.id, {
         name: editName.trim() || detail.name,
-        platform: editPlatform,
         category: editCategory,
         description: editDesc,
         tags: editTags
@@ -176,13 +214,21 @@ export function PresetsPage() {
     });
   };
 
+  const toggleSelectAll = () => {
+    if (selected.size === presets.length) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(presets.map((p) => p.id)));
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">预设仓储</h1>
-          <p className="mt-1 text-sm text-slate-400">
-            集中管理 SillyTavern 与 RP-Hub 对话预设、Instruct 模板与系统提示词 JSON
+          <h1 className="text-2xl font-bold tracking-tight text-ink">通用预设仓储</h1>
+          <p className="mt-1 text-sm text-ink-muted">
+            统一管理通用对话预设、Instruct 模板、Context 配置与系统提示词 JSON
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -197,27 +243,23 @@ export function PresetsPage() {
           )}
           <Button variant="primary" onClick={() => setImportOpen(true)}>
             <Plus className="h-4 w-4" />
-            批量导入预设
+            导入预设
           </Button>
         </div>
       </div>
 
-      {/* 筛选栏 */}
-      <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-800 bg-surface-900 p-4">
-        <div className="flex rounded-xl border border-slate-800 bg-surface-950 p-1 text-xs">
-          {[
-            { value: "all", label: "全部平台" },
-            { value: "sillytavern", label: "酒馆预设" },
-            { value: "rphub", label: "RP-Hub 预设" },
-            { value: "both", label: "双端通用" },
-          ].map((tab) => (
+      {/* 分类与实时检索栏 */}
+      <div className="cv-card-elevated flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel p-4">
+        <div className="flex flex-wrap gap-1 rounded-xl border border-line bg-inset p-1 text-xs">
+          {CATEGORY_TABS.map((tab) => (
             <button
               key={tab.value}
-              onClick={() => setPlatform(tab.value)}
-              className={`rounded-lg px-3 py-1.5 font-medium transition-colors ${
-                platform === tab.value
-                  ? "bg-indigo-600 text-white"
-                  : "text-slate-400 hover:text-slate-200"
+              type="button"
+              onClick={() => setCategory(tab.value)}
+              className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
+                category === tab.value
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : "text-ink-muted hover:text-ink"
               }`}
             >
               {tab.label}
@@ -225,80 +267,95 @@ export function PresetsPage() {
           ))}
         </div>
 
-        <select
-          value={category}
-          onChange={(e) => setCategory(e.target.value)}
-          className="rounded-xl border border-slate-700/80 bg-surface-950 px-3 py-2 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
-        >
-          <option value="all">全部分类</option>
-          <option value="chat">对话参数 (Chat)</option>
-          <option value="instruct">Instruct 模板</option>
-          <option value="context">Context 模板</option>
-          <option value="sysprompt">系统提示词</option>
-          <option value="other">其他</option>
-        </select>
-
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void load();
-            }}
-            placeholder="搜索预设名称或描述..."
-            className="w-full rounded-xl border border-slate-700/80 bg-surface-950 py-2 pl-9 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-          />
+        <div className="flex min-w-[240px] flex-1 items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="实时搜索预设名称、描述或关键词..."
+              className="w-full rounded-xl border border-line bg-inset py-2 pl-9 pr-8 text-sm text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
+            />
+            {q && (
+              <button
+                type="button"
+                onClick={() => setQ("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          {presets.length > 0 && (
+            <Button variant="ghost" size="sm" onClick={toggleSelectAll}>
+              {selected.size === presets.length ? (
+                <CheckSquare className="h-4 w-4 text-indigo-500" />
+              ) : (
+                <Square className="h-4 w-4" />
+              )}
+              {selected.size === presets.length ? "取消全选" : "全选"}
+            </Button>
+          )}
         </div>
-        <Button variant="secondary" onClick={() => void load()}>
-          搜索
-        </Button>
       </div>
 
       {/* 列表 */}
       {loading ? (
-        <div className="py-16 text-center text-sm text-slate-400">正在加载预设...</div>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-44 rounded-2xl border border-line bg-panel p-5 animate-pulse"
+            >
+              <div className="h-5 w-1/2 rounded bg-panel-subtle" />
+              <div className="mt-3 h-3 w-3/4 rounded bg-panel-subtle" />
+              <div className="mt-2 h-3 w-2/3 rounded bg-panel-subtle" />
+            </div>
+          ))}
+        </div>
       ) : presets.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-800 bg-surface-900/50 py-16 text-center text-sm text-slate-500">
-          暂无匹配的预设文件，点击右上角“批量导入预设”上传 `.json` 文件。
+        <div className="rounded-2xl border border-dashed border-line-strong bg-panel/60 py-16 text-center text-sm text-ink-muted">
+          暂无匹配的预设文件，点击右上角「导入预设」上传 `.json` 文件。
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {presets.map((preset) => {
             const checked = selected.has(preset.id);
-            const pInfo = platformLabel(preset.platform);
             return (
               <div
                 key={preset.id}
-                className={`flex flex-col justify-between rounded-2xl border p-5 transition-colors ${
+                onClick={() => void handleOpenDetail(preset.id)}
+                className={`cv-card-elevated group flex cursor-pointer flex-col justify-between rounded-2xl border p-5 transition-all hover:-translate-y-0.5 ${
                   checked
-                    ? "border-indigo-500 bg-indigo-950/20"
-                    : "border-slate-800 bg-surface-900"
+                    ? "border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500/40 dark:bg-indigo-950/20"
+                    : "border-line bg-panel hover:border-indigo-400/60"
                 }`}
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="flex min-w-0 items-start gap-2.5">
                       <input
                         type="checkbox"
                         checked={checked}
+                        onClick={(e) => e.stopPropagation()}
                         onChange={() => toggleSelect(preset.id)}
-                        className="mt-1 h-4 w-4 rounded border-slate-600 bg-surface-950 accent-indigo-500"
+                        className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-line-strong bg-inset accent-indigo-500"
                       />
                       <div className="min-w-0">
-                        <h3 className="truncate font-semibold text-white">{preset.name}</h3>
+                        <h3 className="truncate font-semibold text-ink group-hover:text-indigo-600 dark:group-hover:text-indigo-300">
+                          {preset.name}
+                        </h3>
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
-                          <Badge tone={pInfo.tone}>{pInfo.label}</Badge>
-                          <Badge tone="neutral">
+                          <Badge tone="indigo">
                             <Sliders className="h-3 w-3" />
-                            {preset.category}
+                            {CATEGORY_LABELS[preset.category] || preset.category}
                           </Badge>
                         </div>
                       </div>
                     </div>
                   </div>
 
-                  <p className="mt-3 line-clamp-2 text-xs text-slate-400">
+                  <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-ink-muted">
                     {preset.description || "暂无备注描述"}
                   </p>
 
@@ -307,7 +364,7 @@ export function PresetsPage() {
                       {preset.tags.map((t) => (
                         <span
                           key={t}
-                          className="rounded-md bg-surface-800 px-2 py-0.5 text-[11px] text-slate-300"
+                          className="rounded-md border border-line bg-inset px-2 py-0.5 text-[11px] text-ink-secondary"
                         >
                           #{t}
                         </span>
@@ -316,8 +373,11 @@ export function PresetsPage() {
                   )}
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                  <span className="text-[11px] text-slate-500">
+                <div
+                  className="mt-4 flex items-center justify-between border-t border-line pt-3"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span className="text-[11px] text-ink-muted">
                     {formatBytes(preset.file_size)} · {formatDateTime(preset.updated_at)}
                   </span>
                   <div className="flex items-center gap-1.5">
@@ -327,11 +387,11 @@ export function PresetsPage() {
                       onClick={() => void handleOpenDetail(preset.id)}
                     >
                       <Eye className="h-3.5 w-3.5" />
-                      预览/编辑
+                      编辑
                     </Button>
                     <a
                       href={`/api/presets/${preset.id}/export`}
-                      className="inline-flex items-center justify-center rounded-lg border border-slate-700/80 bg-surface-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-surface-700"
+                      className="inline-flex items-center justify-center rounded-xl border border-line-strong bg-panel px-2.5 py-1.5 text-xs text-ink-secondary hover:bg-panel-subtle hover:text-ink"
                       title="导出 JSON"
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -342,7 +402,7 @@ export function PresetsPage() {
                       onClick={() => setDeleteTarget([preset.id])}
                       title="删除预设"
                     >
-                      <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                      <Trash2 className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />
                     </Button>
                   </div>
                 </div>
@@ -356,17 +416,17 @@ export function PresetsPage() {
       <Modal
         open={importOpen}
         onClose={() => setImportOpen(false)}
-        title="批量导入预设 (JSON)"
-        subtitle="支持一次性拖入多个 SillyTavern 或 RP-Hub 预设 JSON 文件"
+        title="批量导入通用预设 (JSON)"
+        subtitle="支持一次性拖入多个对话参数、Instruct 或提示词预设文件"
       >
         <div className="space-y-4">
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={handleDropFiles}
-            className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-700 bg-surface-950/60 p-8 text-center"
+            className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-line-strong bg-inset p-8 text-center"
           >
-            <Upload className="mb-2 h-8 w-8 text-indigo-400" />
-            <p className="text-sm text-slate-300">将 `.json` 预设文件拖放到此处，或点击选择</p>
+            <Upload className="mb-2 h-8 w-8 text-indigo-500 dark:text-indigo-400" />
+            <p className="text-sm text-ink-secondary">将 `.json` 预设文件拖放到此处，或点击选择</p>
             <label className="mt-3 cursor-pointer rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500">
               选择文件
               <input
@@ -383,12 +443,13 @@ export function PresetsPage() {
           </div>
 
           {importFiles.length > 0 && (
-            <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-800 bg-surface-950 p-3 text-xs text-slate-300">
-              <div className="mb-1.5 flex items-center justify-between text-slate-400">
+            <div className="max-h-36 overflow-y-auto rounded-xl border border-line bg-inset p-3 text-xs text-ink-secondary">
+              <div className="mb-1.5 flex items-center justify-between text-ink-muted">
                 <span>已选 {importFiles.length} 个文件</span>
                 <button
+                  type="button"
                   onClick={() => setImportFiles([])}
-                  className="text-rose-400 hover:underline"
+                  className="text-rose-500 hover:underline"
                 >
                   清空
                 </button>
@@ -403,23 +464,11 @@ export function PresetsPage() {
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs text-slate-400">目标平台</label>
-              <select
-                value={importPlatform}
-                onChange={(e) => setImportPlatform(e.target.value as PlatformSupport)}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-200"
-              >
-                <option value="sillytavern">仅酒馆 (SillyTavern)</option>
-                <option value="rphub">仅 RP-Hub</option>
-                <option value="both">双端通用</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-slate-400">预设分类</label>
+              <label className="mb-1 block text-xs text-ink-muted">预设分类</label>
               <select
                 value={importCategory}
                 onChange={(e) => setImportCategory(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-200"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
               >
                 <option value="auto">自动识别</option>
                 <option value="chat">对话参数 (Chat)</option>
@@ -429,18 +478,17 @@ export function PresetsPage() {
                 <option value="other">其他</option>
               </select>
             </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              附加标签（逗号分隔，可选）
-            </label>
-            <input
-              value={importTags}
-              onChange={(e) => setImportTags(e.target.value)}
-              placeholder="例如: Claude, 破限, 通用"
-              className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
-            />
+            <div>
+              <label className="mb-1 block text-xs text-ink-muted">
+                附加标签（逗号分隔，可选）
+              </label>
+              <input
+                value={importTags}
+                onChange={(e) => setImportTags(e.target.value)}
+                placeholder="例如: Claude, 破限, 通用"
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
+              />
+            </div>
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
@@ -467,80 +515,76 @@ export function PresetsPage() {
       >
         {detail && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">预设名称</label>
+                <label className="mb-1 block text-xs text-ink-muted">预设名称</label>
                 <input
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">适用平台</label>
-                <select
-                  value={editPlatform}
-                  onChange={(e) => setEditPlatform(e.target.value as PlatformSupport)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
-                >
-                  <option value="sillytavern">酒馆预设</option>
-                  <option value="rphub">RP-Hub 预设</option>
-                  <option value="both">双端通用</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">分类</label>
+                <label className="mb-1 block text-xs text-ink-muted">分类</label>
                 <select
                   value={editCategory}
                   onChange={(e) => setEditCategory(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 >
-                  <option value="chat">chat</option>
-                  <option value="instruct">instruct</option>
-                  <option value="context">context</option>
-                  <option value="sysprompt">sysprompt</option>
-                  <option value="other">other</option>
+                  <option value="chat">对话参数 (Chat)</option>
+                  <option value="instruct">Instruct 模板</option>
+                  <option value="context">Context 模板</option>
+                  <option value="sysprompt">系统提示词</option>
+                  <option value="other">其他</option>
                 </select>
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">标签（逗号分隔）</label>
+                <label className="mb-1 block text-xs text-ink-muted">标签（逗号分隔）</label>
                 <input
                   value={editTags}
                   onChange={(e) => setEditTags(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">备注描述</label>
+                <label className="mb-1 block text-xs text-ink-muted">备注描述</label>
                 <input
                   value={editDesc}
                   onChange={(e) => setEditDesc(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
             </div>
 
             <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label className="text-xs text-slate-400">预设 JSON 内容</label>
-                {jsonError && <span className="text-xs text-rose-400">{jsonError}</span>}
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-xs text-ink-muted">预设 JSON 内容</label>
+                <div className="flex items-center gap-2">
+                  {jsonError && (
+                    <span className="text-xs text-rose-500 dark:text-rose-400">{jsonError}</span>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={handleFormatJson}>
+                    <Wand2 className="h-3.5 w-3.5" />
+                    格式化 JSON
+                  </Button>
+                </div>
               </div>
               <textarea
                 rows={14}
                 value={editJson}
                 onChange={(e) => setEditJson(e.target.value)}
                 spellCheck={false}
-                className="w-full rounded-xl border border-slate-700 bg-surface-950 p-3 font-mono text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-line-strong bg-inset p-3 font-mono text-xs text-ink focus:border-indigo-500 focus:outline-none"
               />
             </div>
 
             <div className="flex items-center justify-between pt-2">
               <a
                 href={`/api/presets/${detail.id}/export`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-surface-800 px-3 py-2 text-xs text-slate-200 hover:bg-surface-700"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-panel-subtle px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-panel hover:text-ink"
               >
                 <Download className="h-3.5 w-3.5" />
                 导出 JSON

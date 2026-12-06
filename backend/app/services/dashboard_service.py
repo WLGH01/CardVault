@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import Settings
 from app.db.models import Card, CardTag, Preset, SyncMapping, SyncTarget, Tag
 from app.schemas import DashboardStats, RatingBucket, SyncTargetStatus, TopTagStat
-from app.services.card_service import card_to_summary
+from app.services.card_service import _fetch_version_counts, card_to_summary
 from app.services.sync_service import _compute_target_status
 
 
@@ -26,22 +26,18 @@ def _compute_dir_size(root: Path) -> int:
 
 
 def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
-    active_cards = db.execute(
-        select(Card)
-        .options(
-            selectinload(Card.card_tags).selectinload(CardTag.tag),
-            selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
-            selectinload(Card.versions),
-        )
+    platform_rows = db.execute(
+        select(Card.platform_support, func.count(Card.id))
         .where(Card.is_deleted.is_(False))
-        .order_by(Card.updated_at.desc())
-    ).scalars().all()
+        .group_by(Card.platform_support)
+    ).all()
 
-    total_cards = len(active_cards)
+    total_cards = 0
     platform_counts = {"sillytavern": 0, "rphub": 0, "both": 0}
-    for card in active_cards:
-        key = card.platform_support if card.platform_support in platform_counts else "both"
-        platform_counts[key] += 1
+    for plat, cnt in platform_rows:
+        key = plat if plat in platform_counts else "both"
+        platform_counts[key] += int(cnt)
+        total_cards += int(cnt)
 
     trash_count = db.execute(
         select(func.count(Card.id)).where(Card.is_deleted.is_(True))
@@ -103,8 +99,11 @@ def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
         "3.5-4★": 0,
         "4.5-5★": 0,
     }
-    for card in active_cards:
-        r = card.rating or 0.0
+    rating_values = db.execute(
+        select(Card.rating).where(Card.is_deleted.is_(False))
+    ).scalars().all()
+    for rating_val in rating_values:
+        r = rating_val or 0.0
         if r <= 0:
             buckets["未评分"] += 1
         elif r <= 1.0:
@@ -135,7 +134,25 @@ def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
         for row in top_tag_rows
     ]
 
-    recent_cards = [card_to_summary(card) for card in active_cards[:8]]
+    recent_models = (
+        db.execute(
+            select(Card)
+            .options(
+                selectinload(Card.card_tags).selectinload(CardTag.tag),
+                selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
+            )
+            .where(Card.is_deleted.is_(False))
+            .order_by(Card.updated_at.desc(), Card.created_at.desc())
+            .limit(8)
+        )
+        .scalars()
+        .all()
+    )
+    version_counts = _fetch_version_counts(db, [c.id for c in recent_models])
+    recent_cards = [
+        card_to_summary(card, version_count=version_counts.get(card.id, 1))
+        for card in recent_models
+    ]
 
     return DashboardStats(
         total_cards=total_cards,

@@ -3,18 +3,69 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --cv-canvas: 245 247 251;
+    --cv-panel: 255 255 255;
+    --cv-panel-subtle: 241 245 249;
+    --cv-inset: 248 250 252;
+    --cv-hover: 226 232 240;
+    --cv-line: 226 232 240;
+    --cv-line-strong: 203 213 225;
+    --cv-ink: 15 23 42;
+    --cv-ink-secondary: 51 65 85;
+    --cv-ink-muted: 100 116 139;
+    --cv-ink-faint: 148 163 184;
+    color-scheme: light;
+  }
+
+  .dark {
+    --cv-canvas: 7 9 15;
+    --cv-panel: 14 19 31;
+    --cv-panel-subtle: 22 29 45;
+    --cv-inset: 10 14 23;
+    --cv-hover: 34 44 66;
+    --cv-line: 30 41 59;
+    --cv-line-strong: 51 65 85;
+    --cv-ink: 248 250 252;
+    --cv-ink-secondary: 203 213 225;
+    --cv-ink-muted: 148 163 184;
+    --cv-ink-faint: 100 116 139;
+    color-scheme: dark;
+  }
+
+  body {
+    transition: background-color 220ms ease, color 220ms ease;
+  }
+
   ::-webkit-scrollbar {
     width: 8px;
     height: 8px;
   }
   ::-webkit-scrollbar-track {
-    background: #0f131c;
+    background: rgb(var(--cv-canvas));
   }
   ::-webkit-scrollbar-thumb {
-    background: #283248;
+    background: rgb(var(--cv-line-strong));
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #3b4968;
+    background: rgb(var(--cv-ink-muted));
+  }
+}
+
+@layer utilities {
+  .cv-card-elevated {
+    box-shadow:
+      0 1px 2px rgba(15, 23, 42, 0.05),
+      0 6px 18px -6px rgba(15, 23, 42, 0.08);
+  }
+  .dark .cv-card-elevated {
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 10px 24px -10px rgba(0, 0, 0, 0.55);
+  }
+  .cv-card-tile {
+    content-visibility: auto;
+    contain-intrinsic-size: 220px 330px;
   }
 }

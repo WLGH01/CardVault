@@ -41,7 +41,7 @@ def list_all_presets(
 @router.post("/import", response_model=PresetBatchImportResponse)
 async def import_presets(
     files: list[UploadFile] = File(...),
-    platform: str = Form(default="sillytavern"),
+    platform: str = Form(default="both"),
     category: str = Form(default="auto"),
     extra_tags: str = Form(default=""),
     db: Session = Depends(get_db),

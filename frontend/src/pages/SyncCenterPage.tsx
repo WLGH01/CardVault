@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   DndContext,
   DragOverlay,
@@ -10,22 +11,29 @@ import {
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
-import { CSS } from "@dnd-kit/utilities";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
+  ArrowRightLeft,
+  Check,
+  CheckSquare,
   Copy,
   DownloadCloud,
+  ExternalLink,
   Eye,
   EyeOff,
-  GripVertical,
   KeyRound,
+  Maximize2,
+  Minimize2,
   PlugZap,
   RefreshCw,
   Search,
   Send,
   Settings2,
+  Square,
   Trash2,
   UserSquare2,
+  X,
 } from "lucide-react";
 import { api, formatDateTime } from "@/api/client";
 import type {
@@ -35,128 +43,292 @@ import type {
   SyncTargetConfig,
   SyncTargetType,
 } from "@/types";
-import { Badge, platformLabel } from "@/components/ui/Badge";
+import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
+import { PosterGridSkeleton } from "@/components/ui/Skeleton";
 import { useToast } from "@/components/ui/Toast";
+import { useDebounce } from "@/hooks/useDebounce";
 
-function DraggableVaultCard({
-  card,
-  checked,
-  onToggle,
-}: {
+type DragSource = "vault" | SyncTargetType;
+type TileSize = "large" | "standard";
+
+interface DragPayload {
+  source: DragSource;
   card: CardSummary;
+  cardIds: string[];
+}
+
+const VAULT_GRID: Record<TileSize, string> = {
+  large: "grid grid-cols-2 gap-3 sm:grid-cols-3",
+  standard: "grid grid-cols-3 gap-2.5 sm:grid-cols-4",
+};
+
+const TARGET_GRID: Record<TileSize, string> = {
+  large: "grid grid-cols-2 gap-3 sm:grid-cols-3",
+  standard: "grid grid-cols-3 gap-2.5 sm:grid-cols-4",
+};
+
+interface SyncPosterTileProps {
+  dragId: string;
+  source: DragSource;
+  card: CardSummary;
+  batchIds: string[];
   checked: boolean;
-  onToggle: () => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
-    id: card.id,
-    data: { card },
+  syncState?: "synced" | "pending";
+  onToggleSelect: (id: string) => void;
+  onQuickRemove?: (id: string) => void;
+  onOpenEditor: (id: string) => void;
+}
+
+const SyncPosterTile = memo(function SyncPosterTile({
+  dragId,
+  source,
+  card,
+  batchIds,
+  checked,
+  syncState,
+  onToggleSelect,
+  onQuickRemove,
+  onOpenEditor,
+}: SyncPosterTileProps) {
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
+    id: dragId,
+    data: {
+      source,
+      card,
+      cardIds: checked && batchIds.length > 0 ? batchIds : [card.id],
+    } satisfies DragPayload,
   });
-  const style = transform ? { transform: CSS.Translate.toString(transform) } : undefined;
-  const pInfo = platformLabel(card.platform_support);
+
+  const imgSrc = card.thumb_url || card.avatar_url;
+  const isVault = source === "vault";
 
   return (
     <div
       ref={setNodeRef}
-      style={style}
-      className={`flex items-center gap-2.5 rounded-xl border p-2.5 transition-colors ${
+      {...attributes}
+      {...listeners}
+      onClick={() => onToggleSelect(card.id)}
+      title={
+        isVault
+          ? "点击选中/取消；按住拖拽至右侧移入客户端"
+          : "点击选中/取消；按住拖回左侧卡池或底部移除区"
+      }
+      className={`cv-card-tile group relative aspect-[2/3] cursor-grab select-none overflow-hidden rounded-2xl border bg-slate-900 transition-all duration-150 active:cursor-grabbing ${
         isDragging
-          ? "opacity-40 border-indigo-500 bg-surface-800"
+          ? "scale-95 opacity-35 ring-2 ring-indigo-500"
           : checked
-            ? "border-indigo-500/70 bg-indigo-950/25"
-            : "border-slate-800 bg-surface-950/80 hover:border-slate-700"
+            ? isVault
+              ? "border-indigo-500 ring-2 ring-indigo-500/80 shadow-lg shadow-indigo-500/20"
+              : "border-rose-500 ring-2 ring-rose-500/80 shadow-lg shadow-rose-500/20"
+            : "border-line hover:-translate-y-0.5 hover:border-indigo-400/70 hover:shadow-md"
       }`}
     >
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={onToggle}
-        className="h-4 w-4 shrink-0 accent-indigo-500"
-      />
-      <button
-        type="button"
-        {...attributes}
-        {...listeners}
-        className="cursor-grab rounded p-1 text-slate-500 hover:bg-surface-800 hover:text-slate-300 active:cursor-grabbing"
-        title="拖拽至右侧酒馆或 RP-Hub 区域"
-      >
-        <GripVertical className="h-4 w-4" />
-      </button>
-      {card.avatar_url ? (
-        <img
-          src={card.avatar_url}
-          alt={card.name}
-          className="h-10 w-10 shrink-0 rounded-lg object-cover border border-slate-700"
-        />
+      {/* 完整比例立绘展示 */}
+      {imgSrc ? (
+        <>
+          <img
+            src={imgSrc}
+            alt=""
+            aria-hidden="true"
+            loading="lazy"
+            decoding="async"
+            className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-xl"
+          />
+          <img
+            src={imgSrc}
+            alt={card.name}
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            className="pointer-events-none relative z-[1] h-full w-full object-contain p-0.5 transition-transform duration-200 group-hover:scale-[1.03]"
+          />
+        </>
       ) : (
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-800 text-slate-500">
-          <UserSquare2 className="h-5 w-5" />
+        <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-slate-400">
+          <UserSquare2 className="h-10 w-10 opacity-60" />
+          <span className="mt-1.5 text-[10px]">{card.source_format.toUpperCase()}</span>
         </div>
       )}
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-sm font-medium text-white">{card.name}</span>
-          <Badge tone={pInfo.tone}>{pInfo.label}</Badge>
+
+      {/* 左上角：超大直观选择指示框 */}
+      <div
+        className={`absolute left-2 top-2 z-[4] flex h-7 w-7 items-center justify-center rounded-xl border backdrop-blur-md transition-all ${
+          checked
+            ? isVault
+              ? "border-indigo-400 bg-indigo-600 text-white shadow-md shadow-indigo-600/40"
+              : "border-rose-400 bg-rose-600 text-white shadow-md shadow-rose-600/40"
+            : "border-white/40 bg-black/45 text-transparent group-hover:border-white/80"
+        }`}
+      >
+        <Check className="h-4 w-4 stroke-[2.75]" />
+      </div>
+
+      {/* 右上角：部署/同步状态 & 悬浮快捷按钮 */}
+      <div className="absolute right-2 top-2 z-[4] flex items-center gap-1">
+        {isVault ? (
+          <div className="flex items-center gap-1 group-hover:hidden">
+            {card.deployed_targets.includes("sillytavern") && (
+              <span className="rounded-md bg-amber-500/85 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 shadow-sm">
+                ST
+              </span>
+            )}
+            {card.deployed_targets.includes("rphub") && (
+              <span className="rounded-md bg-cyan-400/90 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 shadow-sm">
+                RP
+              </span>
+            )}
+          </div>
+        ) : (
+          <span
+            className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-md group-hover:hidden ${
+              syncState === "synced"
+                ? "bg-emerald-500/80 text-white"
+                : "bg-amber-500/85 text-slate-950"
+            }`}
+          >
+            {syncState === "synced" ? "已同步" : "待同步"}
+          </span>
+        )}
+
+        <div
+          className="hidden items-center gap-1 rounded-xl border border-white/20 bg-black/65 p-1 backdrop-blur-md group-hover:flex"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => onOpenEditor(card.id)}
+            className="rounded-lg p-1 text-white/90 hover:bg-white/15 hover:text-indigo-300"
+            title="打开编辑器查看详情"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+          </button>
+          {onQuickRemove && (
+            <button
+              type="button"
+              onClick={() => onQuickRemove(card.id)}
+              className="rounded-lg p-1 text-white/90 hover:bg-rose-500/40 hover:text-rose-200"
+              title="从客户端移出（保留仓库本体）"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
-          <span>{card.source_format.toUpperCase()}</span>
-          {card.deployed_targets.includes("sillytavern") && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-amber-300">ST</span>
-          )}
-          {card.deployed_targets.includes("rphub") && (
-            <span className="rounded bg-cyan-500/15 px-1.5 py-0.2 text-cyan-300">RP-Hub</span>
-          )}
+      </div>
+
+      {/* 底部悬浮角色名称 */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] bg-gradient-to-t from-black/92 via-black/50 to-transparent px-2.5 pb-2.5 pt-12">
+        <div className="truncate text-xs font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+          {card.name}
         </div>
       </div>
     </div>
   );
-}
+});
 
 function DroppableZone({
   id,
   accent,
+  activeHighlight,
+  hintText,
   children,
 }: {
   id: string;
-  accent: "amber" | "cyan";
+  accent: "amber" | "cyan" | "rose";
+  activeHighlight?: boolean;
+  hintText?: string;
   children: ReactNode;
 }) {
   const { isOver, setNodeRef } = useDroppable({ id });
-  const ring =
+
+  const overClass =
     accent === "amber"
-      ? "border-amber-500 bg-amber-950/20 ring-2 ring-amber-500/40"
-      : "border-cyan-500 bg-cyan-950/20 ring-2 ring-cyan-500/40";
+      ? "border-amber-500 ring-2 ring-amber-500/45 bg-amber-50/40 dark:bg-amber-950/20"
+      : accent === "cyan"
+        ? "border-cyan-500 ring-2 ring-cyan-500/45 bg-cyan-50/40 dark:bg-cyan-950/20"
+        : "border-rose-500 ring-2 ring-rose-500/45 bg-rose-50/40 dark:bg-rose-950/25";
+
+  const readyClass =
+    accent === "rose"
+      ? "border-rose-400/70 border-dashed"
+      : accent === "amber"
+        ? "border-amber-400/60"
+        : "border-cyan-400/60";
 
   return (
     <div
       ref={setNodeRef}
-      className={`flex h-[640px] flex-col rounded-2xl border transition-all ${
-        isOver ? ring : "border-slate-800 bg-surface-900"
+      className={`cv-card-elevated relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border bg-panel transition-all ${
+        isOver ? overClass : activeHighlight ? readyClass : "border-line"
       }`}
     >
       {children}
+      {isOver && hintText && (
+        <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 rounded-xl border border-white/20 bg-slate-950/85 px-4 py-2.5 text-center text-xs font-semibold text-white shadow-xl backdrop-blur-md">
+          {hintText}
+        </div>
+      )}
     </div>
+  );
+}
+
+function BottomRemoveDropBar({ sourceLabel }: { sourceLabel: string }) {
+  const { isOver, setNodeRef } = useDroppable({ id: "drop-remove-bar" });
+  return (
+    <motion.div
+      ref={setNodeRef}
+      initial={{ opacity: 0, y: 24 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 24 }}
+      className={`fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border-2 border-dashed px-6 py-3.5 text-sm font-semibold shadow-2xl backdrop-blur-xl transition-all ${
+        isOver
+          ? "scale-105 border-rose-400 bg-rose-600 text-white"
+          : "border-rose-500/70 bg-rose-950/90 text-rose-100"
+      }`}
+    >
+      <Trash2 className="h-4 w-4" />
+      <span>松手将卡片从 {sourceLabel} 移出（默认保留仓库本体）</span>
+    </motion.div>
   );
 }
 
 export function SyncCenterPage() {
   const [overview, setOverview] = useState<SyncOverviewResponse | null>(null);
   const [vaultCards, setVaultCards] = useState<CardSummary[]>([]);
+  const [vaultTotal, setVaultTotal] = useState(0);
+  const [vaultPage, setVaultPage] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
 
-  // Filters on left vault column
+  // Fullscreen & card size
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [tileSize, setTileSize] = useState<TileSize>(() => {
+    try {
+      return window.localStorage.getItem("cardvault-sync-size") === "standard"
+        ? "standard"
+        : "large";
+    } catch {
+      return "large";
+    }
+  });
+
+  // Column search filters
   const [q, setQ] = useState("");
+  const debouncedQ = useDebounce(q, 250);
   const [platform, setPlatform] = useState("all");
   const [onlyUndeployed, setOnlyUndeployed] = useState(false);
+  const [stFilter, setStFilter] = useState("");
+  const [rpFilter, setRpFilter] = useState("");
 
   // Selections per column
   const [selectedVault, setSelectedVault] = useState<Set<string>>(new Set());
   const [selectedST, setSelectedST] = useState<Set<string>>(new Set());
   const [selectedRP, setSelectedRP] = useState<Set<string>>(new Set());
 
-  // Drag overlay
-  const [draggingCard, setDraggingCard] = useState<CardSummary | null>(null);
+  // Drag overlay state
+  const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
 
   // Remove confirmation modal
   const [removeModal, setRemoveModal] = useState<{
@@ -175,26 +347,49 @@ export function SyncCenterPage() {
   const [testingTarget, setTestingTarget] = useState<SyncTargetType | null>(null);
 
   const { notify } = useToast();
+  const navigate = useNavigate();
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
   );
 
-  const loadAll = async () => {
+  const updateTileSize = (next: TileSize) => {
+    setTileSize(next);
+    try {
+      window.localStorage.setItem("cardvault-sync-size", next);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !removeModal && !configModalTarget) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isFullscreen, removeModal, configModalTarget]);
+
+  const loadAll = useCallback(async () => {
     setLoading(true);
     try {
       const [ov, vc] = await Promise.all([
         api.getSyncOverview(),
         api.listCards({
-          q,
+          q: debouncedQ,
           platform_support: platform,
           deployed_to: onlyUndeployed ? "none" : "all",
           page: 1,
-          page_size: 200,
+          page_size: 60,
         }),
       ]);
       setOverview(ov);
       setVaultCards(vc.items);
+      setVaultTotal(vc.total);
+      setVaultPage(1);
       setSelectedVault(new Set());
       setSelectedST(new Set());
       setSelectedRP(new Set());
@@ -203,11 +398,37 @@ export function SyncCenterPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [debouncedQ, platform, onlyUndeployed, notify]);
 
   useEffect(() => {
     void loadAll();
-  }, [platform, onlyUndeployed]);
+  }, [loadAll]);
+
+  const loadMoreVault = async () => {
+    if (loadingMore || vaultCards.length >= vaultTotal) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = vaultPage + 1;
+      const res = await api.listCards({
+        q: debouncedQ,
+        platform_support: platform,
+        deployed_to: onlyUndeployed ? "none" : "all",
+        page: nextPage,
+        page_size: 60,
+      });
+      setVaultCards((prev) => {
+        const existing = new Set(prev.map((c) => c.id));
+        const extra = res.items.filter((c) => !existing.has(c.id));
+        return [...prev, ...extra];
+      });
+      setVaultTotal(res.total);
+      setVaultPage(nextPage);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "加载更多失败", "error");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const targetByType = (t: SyncTargetType): SyncTargetConfig | undefined =>
     overview?.targets.find((item) => item.type === t);
@@ -233,18 +454,38 @@ export function SyncCenterPage() {
   };
 
   const handleDragStart = (event: DragStartEvent) => {
-    const card = (event.active.data.current as { card?: CardSummary } | undefined)?.card;
-    if (card) setDraggingCard(card);
+    const payload = event.active.data.current as DragPayload | undefined;
+    if (payload) {
+      setActiveDrag(payload);
+    }
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
-    setDraggingCard(null);
-    const overId = event.over?.id;
-    const cardId = String(event.active.id);
-    if (overId === "drop-sillytavern") {
-      void handleDeploy("sillytavern", [cardId]);
-    } else if (overId === "drop-rphub") {
-      void handleDeploy("rphub", [cardId]);
+    const currentDrag = activeDrag;
+    setActiveDrag(null);
+    if (!currentDrag) return;
+    const overId = event.over?.id ? String(event.over.id) : null;
+    if (!overId) return;
+
+    const { source, cardIds } = currentDrag;
+
+    // 1. Deploy / move into SillyTavern or RP-Hub
+    if (overId === "drop-sillytavern" && source !== "sillytavern") {
+      void handleDeploy("sillytavern", cardIds);
+      return;
+    }
+    if (overId === "drop-rphub" && source !== "rphub") {
+      void handleDeploy("rphub", cardIds);
+      return;
+    }
+
+    // 2. Remove from deployed column back to Vault or bottom drop bar
+    if (
+      (source === "sillytavern" || source === "rphub") &&
+      (overId === "drop-vault-remove" || overId === "drop-remove-bar")
+    ) {
+      setAlsoTrash(false);
+      setRemoveModal({ target: source, cardIds });
     }
   };
 
@@ -340,17 +581,55 @@ export function SyncCenterPage() {
     }
   };
 
-  const toggleInSet = (
+  const toggleInSet = useCallback(
+    (setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) => {
+      setter((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const toggleSelectAllIds = (
+    ids: string[],
+    current: Set<string>,
     setter: React.Dispatch<React.SetStateAction<Set<string>>>,
-    id: string,
   ) => {
-    setter((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    if (ids.length > 0 && ids.every((id) => current.has(id))) {
+      setter(new Set());
+    } else {
+      setter(new Set(ids));
+    }
   };
+
+  const filteredST = useMemo(() => {
+    const list = overview?.sillytavern_cards ?? [];
+    const needle = stFilter.trim().toLowerCase();
+    if (!needle) return list;
+    return list.filter((item) => item.card.name.toLowerCase().includes(needle));
+  }, [overview?.sillytavern_cards, stFilter]);
+
+  const filteredRP = useMemo(() => {
+    const list = overview?.rphub_cards ?? [];
+    const needle = rpFilter.trim().toLowerCase();
+    if (!needle) return list;
+    return list.filter((item) => item.card.name.toLowerCase().includes(needle));
+  }, [overview?.rphub_cards, rpFilter]);
+
+  const selectedVaultArray = useMemo(() => Array.from(selectedVault), [selectedVault]);
+  const selectedSTArray = useMemo(() => Array.from(selectedST), [selectedST]);
+  const selectedRPArray = useMemo(() => Array.from(selectedRP), [selectedRP]);
+
+  const openEditor = useCallback(
+    (id: string) => {
+      setIsFullscreen(false);
+      navigate(`/editor/${id}`);
+    },
+    [navigate],
+  );
 
   const statusBadge = (cfg: SyncTargetConfig | undefined) => {
     if (!cfg) return <Badge tone="neutral">未知</Badge>;
@@ -359,21 +638,37 @@ export function SyncCenterPage() {
     return <Badge tone="neutral">离线</Badge>;
   };
 
+  const draggingDeployed = activeDrag?.source === "sillytavern" || activeDrag?.source === "rphub";
+  const draggingFromVault = activeDrag?.source === "vault";
+
   const renderDeployedColumn = (
     targetType: SyncTargetType,
     title: string,
     accent: "amber" | "cyan",
     items: SyncDeployedCard[],
+    filterValue: string,
+    setFilterValue: (v: string) => void,
     selectedSet: Set<string>,
+    selectedArray: string[],
     setSelectedSet: React.Dispatch<React.SetStateAction<Set<string>>>,
   ) => {
     const cfg = targetByType(targetType);
+    const allIds = items.map((i) => i.card_id);
+    const allChecked = allIds.length > 0 && allIds.every((id) => selectedSet.has(id));
+    const canDropDeploy =
+      draggingFromVault || (activeDrag !== null && activeDrag.source !== targetType);
+
     return (
-      <DroppableZone id={`drop-${targetType}`} accent={accent}>
-        <div className="border-b border-slate-800 p-4 space-y-3">
+      <DroppableZone
+        id={`drop-${targetType}`}
+        accent={accent}
+        activeHighlight={canDropDeploy}
+        hintText={`松手部署至 ${title}（${activeDrag?.cardIds.length ?? 1} 张）`}
+      >
+        <div className="space-y-2.5 border-b border-line p-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold text-white">{title}</h2>
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-sm font-bold text-ink">{title}</h2>
               {statusBadge(cfg)}
             </div>
             <div className="flex items-center gap-1">
@@ -405,18 +700,47 @@ export function SyncCenterPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
             <span>
-              已部署 {items.length} 张 · 最后同步: {formatDateTime(cfg?.last_sync_at ?? null)}
+              已部署 <strong className="text-ink-secondary">{items.length}</strong> 张 · 最后同步:{" "}
+              {formatDateTime(cfg?.last_sync_at ?? null)}
             </span>
             {cfg && cfg.pending_commands > 0 && (
               <Badge tone="amber">队列待处理 {cfg.pending_commands}</Badge>
             )}
           </div>
 
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
+              <input
+                value={filterValue}
+                onChange={(e) => setFilterValue(e.target.value)}
+                placeholder="筛选已部署卡片..."
+                className="w-full rounded-xl border border-line bg-inset py-1.5 pl-8 pr-2 text-xs text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            {items.length > 0 && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => toggleSelectAllIds(allIds, selectedSet, setSelectedSet)}
+              >
+                {allChecked ? (
+                  <CheckSquare className="h-3.5 w-3.5 text-rose-500" />
+                ) : (
+                  <Square className="h-3.5 w-3.5" />
+                )}
+                {allChecked ? "取消" : "全选"}
+              </Button>
+            )}
+          </div>
+
           {selectedSet.size > 0 && (
-            <div className="flex items-center justify-between rounded-xl border border-rose-500/30 bg-rose-950/25 px-3 py-2">
-              <span className="text-xs text-rose-200">已选 {selectedSet.size} 张</span>
+            <div className="flex items-center justify-between rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 dark:border-rose-500/35 dark:bg-rose-950/30">
+              <span className="text-xs font-semibold text-rose-700 dark:text-rose-200">
+                已选 {selectedSet.size} 张（可直接拖回左侧移出）
+              </span>
               <Button
                 size="sm"
                 variant="danger"
@@ -424,150 +748,205 @@ export function SyncCenterPage() {
                   setAlsoTrash(false);
                   setRemoveModal({
                     target: targetType,
-                    cardIds: Array.from(selectedSet),
+                    cardIds: selectedArray,
                   });
                 }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                批量移除
+                批量移出
               </Button>
             </div>
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-2">
-          {items.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
-              从左侧仓库拖拽角色卡到此处，或勾选后点击推送按钮
+        <div className="flex-1 overflow-y-auto p-3">
+          {loading ? (
+            <PosterGridSkeleton count={6} className={TARGET_GRID[tileSize]} />
+          ) : items.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line-strong p-6 text-center text-xs text-ink-muted">
+              从左侧仓库拖入角色卡到此处，或点选后点击推送按钮
             </div>
           ) : (
-            items.map((item) => {
-              const checked = selectedSet.has(item.card_id);
-              return (
-                <div
+            <div className={TARGET_GRID[tileSize]}>
+              {items.map((item) => (
+                <SyncPosterTile
                   key={item.mapping_id}
-                  className={`flex items-center gap-2.5 rounded-xl border p-2.5 ${
-                    checked
-                      ? "border-rose-500/60 bg-rose-950/20"
-                      : "border-slate-800 bg-surface-950/70"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleInSet(setSelectedSet, item.card_id)}
-                    className="h-4 w-4 shrink-0 accent-rose-500"
-                  />
-                  {item.card.avatar_url ? (
-                    <img
-                      src={item.card.avatar_url}
-                      alt={item.card.name}
-                      className="h-10 w-10 shrink-0 rounded-lg object-cover border border-slate-700"
-                    />
-                  ) : (
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-800 text-slate-500">
-                      <UserSquare2 className="h-5 w-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-medium text-white">
-                        {item.card.name}
-                      </span>
-                      <Badge tone={item.sync_state === "synced" ? "emerald" : "amber"}>
-                        {item.sync_state === "synced" ? "已同步" : "待插件同步"}
-                      </Badge>
-                    </div>
-                    <div className="mt-0.5 truncate text-[11px] text-slate-500">
-                      {formatDateTime(item.synced_at)}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setAlsoTrash(false);
-                      setRemoveModal({
-                        target: targetType,
-                        cardIds: [item.card_id],
-                      });
-                    }}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-surface-800 hover:text-rose-400"
-                    title="从客户端移除（默认保留仓库本体）"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              );
-            })
+                  dragId={`${targetType}:${item.card_id}`}
+                  source={targetType}
+                  card={item.card}
+                  batchIds={selectedArray}
+                  checked={selectedSet.has(item.card_id)}
+                  syncState={item.sync_state}
+                  onToggleSelect={(id) => toggleInSet(setSelectedSet, id)}
+                  onQuickRemove={(id) => {
+                    setAlsoTrash(false);
+                    setRemoveModal({ target: targetType, cardIds: [id] });
+                  }}
+                  onOpenEditor={openEditor}
+                />
+              ))}
+            </div>
           )}
         </div>
       </DroppableZone>
     );
   };
 
+  const allVaultIds = vaultCards.map((c) => c.id);
+  const allVaultChecked =
+    allVaultIds.length > 0 && allVaultIds.every((id) => selectedVault.has(id));
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div
+      className={
+        isFullscreen
+          ? "fixed inset-0 z-40 flex flex-col gap-3 bg-canvas p-4"
+          : "flex flex-col gap-4"
+      }
+    >
+      {/* 顶部工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-white">双端同步与调度中心</h1>
-          <p className="mt-1 text-sm text-slate-400">
-            拖拽仓库角色卡至 SillyTavern 或 RP-Hub 已部署区触发同步，支持批量推送与安全移除
+          <h1 className="text-xl font-bold tracking-tight text-ink sm:text-2xl">
+            双端同步与调度中心
+          </h1>
+          <p className="mt-0.5 text-xs text-ink-muted sm:text-sm">
+            点击卡片大图一键多选 · 双向拖拽即可完成「移入部署」与「移出客户端」（支持批量拖拽）
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* 卡片大小切换 */}
+          <div className="hidden items-center rounded-xl border border-line bg-panel p-1 text-xs sm:flex">
+            <button
+              type="button"
+              onClick={() => updateTileSize("large")}
+              className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                tileSize === "large"
+                  ? "bg-indigo-600 text-white"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              大图海报
+            </button>
+            <button
+              type="button"
+              onClick={() => updateTileSize("standard")}
+              className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                tileSize === "standard"
+                  ? "bg-indigo-600 text-white"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              紧凑网格
+            </button>
+          </div>
+
+          <Button
+            variant={isFullscreen ? "primary" : "secondary"}
+            onClick={() => setIsFullscreen((f) => !f)}
+            title={isFullscreen ? "退出全屏视图 (Esc)" : "进入全屏大图调度"}
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="h-4 w-4" />
+                退出全屏
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-4 w-4" />
+                全屏视图
+              </>
+            )}
+          </Button>
+
           <Button variant="secondary" onClick={() => handleOpenConfig("sillytavern")}>
             <KeyRound className="h-4 w-4" />
-            接口密钥与接入配置
+            接入与密钥
           </Button>
+
           <Button variant="secondary" onClick={() => void loadAll()} disabled={loading}>
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-            刷新状态
+            刷新
           </Button>
         </div>
       </div>
 
-      {/* 三栏拖拽调度面板 */}
+      {/* 三栏全屏拖拽调度面板 */}
       <DndContext
         sensors={sensors}
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
       >
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-          {/* 左栏: 仓库卡池 */}
-          <div className="flex h-[640px] flex-col rounded-2xl border border-slate-800 bg-surface-900">
-            <div className="space-y-3 border-b border-slate-800 p-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-white">
-                  仓库卡池 ({vaultCards.length})
+        <div
+          className={`grid grid-cols-1 gap-4 xl:grid-cols-3 ${
+            isFullscreen ? "min-h-0 flex-1" : "h-[calc(100vh-10rem)] min-h-[620px]"
+          }`}
+        >
+          {/* 左栏: 仓库卡池（同时也是拖回移出落区） */}
+          <DroppableZone
+            id="drop-vault-remove"
+            accent="rose"
+            activeHighlight={draggingDeployed}
+            hintText={`松手将 ${activeDrag?.cardIds.length ?? 1} 张卡片从客户端移出（保留仓库本体）`}
+          >
+            <div className="space-y-2.5 border-b border-line p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-ink">
+                  仓库卡池 ({vaultCards.length} / {vaultTotal})
                 </h2>
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={onlyUndeployed}
-                    onChange={(e) => setOnlyUndeployed(e.target.checked)}
-                    className="accent-indigo-500"
-                  />
-                  仅看未部署
-                </label>
+                <div className="flex items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-ink-muted">
+                    <input
+                      type="checkbox"
+                      checked={onlyUndeployed}
+                      onChange={(e) => setOnlyUndeployed(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    仅看未部署
+                  </label>
+                  {vaultCards.length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        toggleSelectAllIds(allVaultIds, selectedVault, setSelectedVault)
+                      }
+                    >
+                      {allVaultChecked ? (
+                        <CheckSquare className="h-3.5 w-3.5 text-indigo-500" />
+                      ) : (
+                        <Square className="h-3.5 w-3.5" />
+                      )}
+                      {allVaultChecked ? "取消" : "全选"}
+                    </Button>
+                  )}
+                </div>
               </div>
 
               <div className="flex gap-2">
                 <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
                   <input
                     value={q}
                     onChange={(e) => setQ(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void loadAll();
-                    }}
-                    placeholder="搜索卡池..."
-                    className="w-full rounded-xl border border-slate-700/80 bg-surface-950 py-1.5 pl-8 pr-2 text-xs text-slate-100"
+                    placeholder="实时搜索卡池..."
+                    className="w-full rounded-xl border border-line bg-inset py-1.5 pl-8 pr-7 text-xs text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
                   />
+                  {q && (
+                    <button
+                      type="button"
+                      onClick={() => setQ("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
                 </div>
                 <select
                   value={platform}
                   onChange={(e) => setPlatform(e.target.value)}
-                  className="rounded-xl border border-slate-700/80 bg-surface-950 px-2.5 py-1.5 text-xs text-slate-200"
+                  className="rounded-xl border border-line bg-inset px-2.5 py-1.5 text-xs text-ink-secondary"
                 >
                   <option value="all">全部平台</option>
                   <option value="sillytavern">仅酒馆</option>
@@ -577,55 +956,84 @@ export function SyncCenterPage() {
               </div>
 
               {selectedVault.size > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-2">
-                  <span className="text-xs text-indigo-200">已选 {selectedVault.size}:</span>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() =>
-                      void handleDeploy("sillytavern", Array.from(selectedVault))
-                    }
-                  >
-                    <Send className="h-3 w-3" />
-                    加入酒馆
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void handleDeploy("rphub", Array.from(selectedVault))}
-                  >
-                    <Send className="h-3 w-3" />
-                    加入 RP-Hub
-                  </Button>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 dark:border-indigo-500/35 dark:bg-indigo-950/30">
+                  <span className="text-xs font-semibold text-indigo-700 dark:text-indigo-200">
+                    已选 {selectedVault.size} 张（可按住拖入右侧）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => void handleDeploy("sillytavern", selectedVaultArray)}
+                    >
+                      <Send className="h-3 w-3" />
+                      推酒馆
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleDeploy("rphub", selectedVaultArray)}
+                    >
+                      <Send className="h-3 w-3" />
+                      推 RP-Hub
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
-              {vaultCards.length === 0 ? (
-                <div className="py-16 text-center text-xs text-slate-500">
+            <div className="flex-1 overflow-y-auto p-3">
+              {loading ? (
+                <PosterGridSkeleton count={6} className={VAULT_GRID[tileSize]} />
+              ) : vaultCards.length === 0 ? (
+                <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-line-strong text-xs text-ink-muted">
                   暂无符合条件的角色卡
                 </div>
               ) : (
-                vaultCards.map((card) => (
-                  <DraggableVaultCard
-                    key={card.id}
-                    card={card}
-                    checked={selectedVault.has(card.id)}
-                    onToggle={() => toggleInSet(setSelectedVault, card.id)}
-                  />
-                ))
+                <div className="space-y-3">
+                  <div className={VAULT_GRID[tileSize]}>
+                    {vaultCards.map((card) => (
+                      <SyncPosterTile
+                        key={card.id}
+                        dragId={`vault:${card.id}`}
+                        source="vault"
+                        card={card}
+                        batchIds={selectedVaultArray}
+                        checked={selectedVault.has(card.id)}
+                        onToggleSelect={(id) => toggleInSet(setSelectedVault, id)}
+                        onOpenEditor={openEditor}
+                      />
+                    ))}
+                  </div>
+                  {vaultCards.length < vaultTotal && (
+                    <div className="flex justify-center pt-1">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={loadingMore}
+                        onClick={() => void loadMoreVault()}
+                      >
+                        {loadingMore
+                          ? "加载中..."
+                          : `加载更多 (${vaultCards.length} / ${vaultTotal})`}
+                      </Button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-          </div>
+          </DroppableZone>
 
           {/* 中栏: SillyTavern 已部署区 */}
           {renderDeployedColumn(
             "sillytavern",
             "SillyTavern 已部署区",
             "amber",
-            overview?.sillytavern_cards ?? [],
+            filteredST,
+            stFilter,
+            setStFilter,
             selectedST,
+            selectedSTArray,
             setSelectedST,
           )}
 
@@ -634,18 +1042,59 @@ export function SyncCenterPage() {
             "rphub",
             "RP-Hub 已部署区",
             "cyan",
-            overview?.rphub_cards ?? [],
+            filteredRP,
+            rpFilter,
+            setRpFilter,
             selectedRP,
+            selectedRPArray,
             setSelectedRP,
           )}
         </div>
 
+        {/* 拖动已部署卡片时底部出现的移出确认落条 */}
+        <AnimatePresence>
+          {draggingDeployed && activeDrag && (
+            <BottomRemoveDropBar
+              sourceLabel={
+                activeDrag.source === "sillytavern" ? "SillyTavern" : "RP-Hub"
+              }
+            />
+          )}
+        </AnimatePresence>
+
+        {/* 拖拽悬浮海报 */}
         <DragOverlay>
-          {draggingCard ? (
-            <div className="flex items-center gap-2.5 rounded-xl border border-indigo-400 bg-surface-900 px-3 py-2 shadow-2xl">
-              <GripVertical className="h-4 w-4 text-indigo-300" />
-              <span className="text-sm font-semibold text-white">{draggingCard.name}</span>
-              <Badge tone="indigo">拖拽部署中</Badge>
+          {activeDrag ? (
+            <div className="flex w-40 flex-col overflow-hidden rounded-2xl border-2 border-indigo-400 bg-slate-900 shadow-2xl ring-4 ring-indigo-500/25">
+              <div className="relative aspect-[2/3] w-full bg-slate-950">
+                {activeDrag.card.thumb_url || activeDrag.card.avatar_url ? (
+                  <img
+                    src={activeDrag.card.thumb_url || activeDrag.card.avatar_url || ""}
+                    alt={activeDrag.card.name}
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-slate-400">
+                    <UserSquare2 className="h-10 w-10" />
+                  </div>
+                )}
+                {activeDrag.cardIds.length > 1 && (
+                  <span className="absolute right-2 top-2 rounded-full bg-indigo-600 px-2 py-0.5 text-xs font-bold text-white shadow">
+                    +{activeDrag.cardIds.length} 张
+                  </span>
+                )}
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-2.5 pb-2 pt-8">
+                  <div className="truncate text-xs font-bold text-white">
+                    {activeDrag.card.name}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-center gap-1 bg-indigo-600 py-1 text-[11px] font-semibold text-white">
+                <ArrowRightLeft className="h-3 w-3" />
+                {activeDrag.source === "vault"
+                  ? `移入客户端 (${activeDrag.cardIds.length})`
+                  : `拖拽调度 (${activeDrag.cardIds.length})`}
+              </div>
             </div>
           ) : null}
         </DragOverlay>
@@ -659,8 +1108,8 @@ export function SyncCenterPage() {
         maxWidth="max-w-md"
       >
         <div className="space-y-4">
-          <div className="flex items-start gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/25 p-3.5 text-xs text-emerald-100">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
+          <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/25 dark:text-emerald-100">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <div>
               <strong>安全保证：</strong>
               从客户端移除选中的 {removeModal?.cardIds.length ?? 0} 张角色卡，
@@ -668,7 +1117,7 @@ export function SyncCenterPage() {
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-800 bg-surface-950 p-3 text-xs text-slate-300">
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-line bg-inset p-3 text-xs text-ink-secondary">
             <input
               type="checkbox"
               checked={alsoTrash}
@@ -701,10 +1150,9 @@ export function SyncCenterPage() {
         maxWidth="max-w-xl"
       >
         <div className="space-y-5">
-          {/* CardVault Server X-API-Key */}
-          <div className="space-y-2 rounded-xl border border-slate-800 bg-surface-950 p-4">
+          <div className="space-y-2 rounded-xl border border-line bg-inset p-4">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">
+              <span className="text-xs font-semibold text-ink">
                 CardVault 入站鉴权密钥 (X-API-Key)
               </span>
               <Button size="sm" variant="ghost" onClick={() => void handleRotateApiKey()}>
@@ -712,7 +1160,7 @@ export function SyncCenterPage() {
                 重新生成密钥
               </Button>
             </div>
-            <p className="text-[11px] text-slate-400">
+            <p className="text-[11px] text-ink-muted">
               在 SillyTavern 插件设置或 RP-Hub 环境变量中填入当前密钥与 CardVault 地址。
             </p>
             <div className="flex items-center gap-2">
@@ -720,7 +1168,7 @@ export function SyncCenterPage() {
                 readOnly
                 type={showKey ? "text" : "password"}
                 value={overview?.api_key ?? ""}
-                className="flex-1 rounded-lg border border-slate-700 bg-surface-900 px-3 py-1.5 font-mono text-xs text-indigo-200"
+                className="flex-1 rounded-lg border border-line-strong bg-panel px-3 py-1.5 font-mono text-xs text-indigo-600 dark:text-indigo-200"
               />
               <Button size="sm" variant="secondary" onClick={() => setShowKey((s) => !s)}>
                 {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
@@ -735,18 +1183,18 @@ export function SyncCenterPage() {
           {configModalTarget === "rphub" ? (
             <div className="space-y-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">
+                <label className="mb-1 block text-xs text-ink-muted">
                   RP-Hub 服务端地址 (例如 http://192.168.1.10:3000)
                 </label>
                 <input
                   value={editEndpoint}
                   onChange={(e) => setEditEndpoint(e.target.value)}
                   placeholder="http://your-rphub-host:port"
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">
+                <label className="mb-1 block text-xs text-ink-muted">
                   RP-Hub 适配器密钥 (`X-API-Key`，留空则保持原值)
                 </label>
                 <input
@@ -754,7 +1202,7 @@ export function SyncCenterPage() {
                   value={editTargetApiKey}
                   onChange={(e) => setEditTargetApiKey(e.target.value)}
                   placeholder={targetByType("rphub")?.api_key_preview || "输入 RP-Hub X-API-Key"}
-                  className="w-full rounded-xl border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-slate-100"
+                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
@@ -771,10 +1219,15 @@ export function SyncCenterPage() {
               </div>
             </div>
           ) : (
-            <div className="space-y-2 rounded-xl border border-slate-800 bg-surface-950/60 p-4 text-xs text-slate-300 leading-relaxed">
-              <div className="font-semibold text-amber-300">SillyTavern 插件接入步骤：</div>
+            <div className="space-y-2 rounded-xl border border-line bg-inset p-4 text-xs leading-relaxed text-ink-secondary">
+              <div className="font-semibold text-amber-600 dark:text-amber-300">
+                SillyTavern 插件接入步骤：
+              </div>
               <div>1. 在酒馆「扩展」页面安装本仓库 `st-extension` 目录。</div>
-              <div>2. 在酒馆扩展设置中展开 **CardVault Sync**，填入当前 CardVault 访问地址与上方 `X-API-Key`。</div>
+              <div>
+                2. 在酒馆扩展设置中展开 <strong>CardVault Sync</strong>，填入当前 CardVault
+                访问地址与上方 <code>X-API-Key</code>。
+              </div>
               <div>3. 开启自动轮询或点击「上报本地卡片与标签」，即可实现与本页面双向实时同步。</div>
             </div>
           )}

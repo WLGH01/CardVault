@@ -34,6 +34,7 @@ class CardSummary(BaseModel):
     creator: str
     has_avatar: bool
     avatar_url: str | None = None
+    thumb_url: str | None = None
     source_format: str
     platform_support: str
     rating: float

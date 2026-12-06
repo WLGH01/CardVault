@@ -30,6 +30,7 @@ from app.schemas import (
     SyncTestResponse,
 )
 from app.services.card_service import (
+    _fetch_version_counts,
     _get_or_create_tag,
     card_to_summary,
     export_card_bytes,
@@ -146,7 +147,6 @@ def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
                 selectinload(SyncMapping.card)
                 .selectinload(Card.sync_mappings)
                 .selectinload(SyncMapping.target),
-                selectinload(SyncMapping.card).selectinload(Card.versions),
             )
             .where(SyncMapping.target_id == target_id, Card.is_deleted.is_(False))
             .order_by(SyncMapping.synced_at.desc())
@@ -154,6 +154,7 @@ def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
         .scalars()
         .all()
     )
+    version_counts = _fetch_version_counts(db, [m.card_id for m in mappings])
 
     out: list[SyncDeployedCard] = []
     for m in mappings:
@@ -165,7 +166,7 @@ def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
                 remote_id=m.remote_id,
                 sync_state=state,
                 synced_at=m.synced_at,
-                card=card_to_summary(m.card),
+                card=card_to_summary(m.card, version_count=version_counts.get(m.card_id, 1)),
             )
         )
     return out

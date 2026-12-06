@@ -284,6 +284,11 @@ def restore_backup_archive(settings: Settings, raw_bytes: bytes) -> BackupRestor
             if avatar_file.is_file():
                 shutil.copy2(avatar_file, settings.avatars_dir / avatar_file.name)
 
+        # Clear stale cached thumbnails so they are regenerated cleanly from restored avatars
+        if settings.thumbs_dir.exists():
+            shutil.rmtree(settings.thumbs_dir, ignore_errors=True)
+        settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+
     engine = init_engine(settings.data_dir)
     _run_alembic_upgrade(settings)
     Base.metadata.create_all(bind=engine)

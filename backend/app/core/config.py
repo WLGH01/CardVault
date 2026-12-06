@@ -38,6 +38,10 @@ class Settings(BaseSettings):
         return self.data_dir / "avatars"
 
     @property
+    def thumbs_dir(self) -> Path:
+        return self.data_dir / "thumbs"
+
+    @property
     def backups_dir(self) -> Path:
         return self.data_dir / "backups"
 
@@ -54,6 +58,7 @@ def ensure_data_dirs(settings: Settings) -> None:
     """Ensure all required persistent data directories exist."""
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.avatars_dir.mkdir(parents=True, exist_ok=True)
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
     settings.backups_dir.mkdir(parents=True, exist_ok=True)
     settings.exports_dir.mkdir(parents=True, exist_ok=True)
 
