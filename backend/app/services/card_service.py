@@ -1,0 +1,692 @@
+from __future__ import annotations
+
+import copy
+import json
+import uuid
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.config import Settings
+from app.db.models import Card, CardTag, CardVersion, SyncMapping, SyncTarget, Tag
+from app.schemas import (
+    CardContentUpdate,
+    CardDetail,
+    CardListResponse,
+    CardSummary,
+    CardUpdate,
+    ImportFileResult,
+    TagItem,
+)
+from app.services.png_card import (
+    CardParseError,
+    build_placeholder_png,
+    embed_card_in_png,
+    parse_card_file,
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _extract_card_counts(card_data: dict[str, Any]) -> tuple[int, int, int]:
+    data_obj = card_data.get("data") if isinstance(card_data.get("data"), dict) else card_data
+    lore_entries: list[Any] | dict[Any, Any] = []
+    char_book = data_obj.get("character_book")
+    if isinstance(char_book, dict):
+        raw_entries = char_book.get("entries")
+        if isinstance(raw_entries, (list, dict)):
+            lore_entries = raw_entries
+
+    alt_greetings = data_obj.get("alternate_greetings")
+    alt_count = len(alt_greetings) if isinstance(alt_greetings, list) else 0
+
+    regex_count = 0
+    extensions = data_obj.get("extensions")
+    if isinstance(extensions, dict) and isinstance(extensions.get("regex_scripts"), list):
+        regex_count = len(extensions["regex_scripts"])
+
+    return len(lore_entries), regex_count, alt_count
+
+
+def card_to_summary(card: Card) -> CardSummary:
+    tags = [
+        TagItem(
+            id=ct.tag.id,
+            name=ct.tag.name,
+            color=ct.tag.color,
+            source=ct.source,
+        )
+        for ct in sorted(card.card_tags, key=lambda x: x.tag.name.lower())
+        if ct.tag is not None
+    ]
+    deployed_targets = sorted(
+        {m.target.type for m in card.sync_mappings if m.target is not None}
+    )
+    lore_count, regex_count, alt_count = _extract_card_counts(card.card_data or {})
+    has_avatar = bool(card.avatar_path)
+    return CardSummary(
+        id=card.id,
+        name=card.name,
+        description=card.description,
+        creator=card.creator,
+        has_avatar=has_avatar,
+        avatar_url=f"/api/cards/{card.id}/avatar" if has_avatar else None,
+        source_format=card.source_format,
+        platform_support=card.platform_support,
+        rating=card.rating,
+        file_size=card.file_size,
+        is_deleted=card.is_deleted,
+        deleted_at=card.deleted_at,
+        created_at=card.created_at,
+        updated_at=card.updated_at,
+        tags=tags,
+        deployed_targets=deployed_targets,
+        version_count=len(card.versions) if card.versions is not None else 1,
+        lorebook_count=lore_count,
+        regex_count=regex_count,
+        alt_greetings_count=alt_count,
+    )
+
+
+def card_to_detail(card: Card) -> CardDetail:
+    summary = card_to_summary(card)
+    return CardDetail(**summary.model_dump(), card_data=card.card_data or {})
+
+
+def _get_or_create_tag(db: Session, tag_name: str) -> Tag:
+    cleaned = tag_name.strip()[:120]
+    existing = db.execute(
+        select(Tag).where(func.lower(Tag.name) == cleaned.lower())
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    tag = Tag(name=cleaned)
+    db.add(tag)
+    db.flush()
+    return tag
+
+
+def _load_card_with_relations(db: Session, card_id: str) -> Card | None:
+    stmt = (
+        select(Card)
+        .options(
+            selectinload(Card.card_tags).selectinload(CardTag.tag),
+            selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
+            selectinload(Card.versions),
+        )
+        .where(Card.id == card_id)
+    )
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def import_card_file(
+    db: Session,
+    settings: Settings,
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    platform_support: str = "both",
+    extra_tags: list[str] | None = None,
+) -> ImportFileResult:
+    try:
+        parsed = parse_card_file(filename, raw_bytes)
+    except CardParseError as exc:
+        return ImportFileResult(filename=filename, success=False, error=str(exc))
+
+    card_id = str(uuid.uuid4())
+    avatar_rel: str | None = None
+    if parsed.is_png:
+        settings.avatars_dir.mkdir(parents=True, exist_ok=True)
+        avatar_rel = f"avatars/{card_id}.png"
+        (settings.data_dir / avatar_rel).write_bytes(raw_bytes)
+
+    now = _utcnow()
+    card = Card(
+        id=card_id,
+        name=parsed.name,
+        description=parsed.description,
+        creator=parsed.creator,
+        avatar_path=avatar_rel,
+        source_format=parsed.source_format,
+        card_data=parsed.card_data,
+        platform_support=platform_support if platform_support in {"sillytavern", "rphub", "both"} else "both",
+        rating=0.0,
+        file_size=len(raw_bytes),
+        is_deleted=False,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(card)
+    db.flush()
+
+    seen_tag_ids: set[int] = set()
+    for tag_name in parsed.tags:
+        tag = _get_or_create_tag(db, tag_name)
+        if tag.id not in seen_tag_ids:
+            seen_tag_ids.add(tag.id)
+            db.add(CardTag(card_id=card.id, tag_id=tag.id, source="st_import"))
+
+    for tag_name in extra_tags or []:
+        cleaned = tag_name.strip()
+        if not cleaned:
+            continue
+        tag = _get_or_create_tag(db, cleaned)
+        if tag.id not in seen_tag_ids:
+            seen_tag_ids.add(tag.id)
+            db.add(CardTag(card_id=card.id, tag_id=tag.id, source="manual"))
+
+    version = CardVersion(
+        id=str(uuid.uuid4()),
+        card_id=card.id,
+        version_number=1,
+        note="Initial import",
+        snapshot_data=parsed.card_data,
+        avatar_path=avatar_rel,
+        created_at=now,
+    )
+    db.add(version)
+    db.commit()
+
+    loaded = _load_card_with_relations(db, card.id)
+    assert loaded is not None
+    return ImportFileResult(
+        filename=filename,
+        success=True,
+        card=card_to_summary(loaded),
+        extracted_tags=parsed.tags,
+    )
+
+
+def list_cards(
+    db: Session,
+    *,
+    is_deleted: bool = False,
+    platform_support: str = "all",
+    deployed_to: str = "all",
+    tags: list[str] | None = None,
+    tag_mode: str = "and",
+    min_rating: float | None = None,
+    max_rating: float | None = None,
+    q: str = "",
+    sort_by: str = "updated_at",
+    sort_order: str = "desc",
+    page: int = 1,
+    page_size: int = 40,
+) -> CardListResponse:
+    stmt = (
+        select(Card)
+        .options(
+            selectinload(Card.card_tags).selectinload(CardTag.tag),
+            selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
+            selectinload(Card.versions),
+        )
+        .where(Card.is_deleted.is_(is_deleted))
+    )
+
+    if platform_support in {"sillytavern", "rphub", "both"}:
+        stmt = stmt.where(Card.platform_support == platform_support)
+
+    if deployed_to in {"sillytavern", "rphub"}:
+        deployed_subq = (
+            select(SyncMapping.card_id)
+            .join(SyncTarget, SyncTarget.id == SyncMapping.target_id)
+            .where(SyncTarget.type == deployed_to)
+        )
+        stmt = stmt.where(Card.id.in_(deployed_subq))
+    elif deployed_to == "none":
+        deployed_subq = select(SyncMapping.card_id)
+        stmt = stmt.where(~Card.id.in_(deployed_subq))
+
+    cleaned_tags = [t.strip() for t in (tags or []) if t.strip()]
+    if cleaned_tags:
+        lowered_tags = [t.lower() for t in cleaned_tags]
+        if tag_mode == "or":
+            or_subq = (
+                select(CardTag.card_id)
+                .join(Tag, Tag.id == CardTag.tag_id)
+                .where(func.lower(Tag.name).in_(lowered_tags))
+            )
+            stmt = stmt.where(Card.id.in_(or_subq))
+        else:
+            for tag_val in lowered_tags:
+                and_subq = (
+                    select(CardTag.card_id)
+                    .join(Tag, Tag.id == CardTag.tag_id)
+                    .where(func.lower(Tag.name) == tag_val)
+                )
+                stmt = stmt.where(Card.id.in_(and_subq))
+
+    if min_rating is not None:
+        stmt = stmt.where(Card.rating >= min_rating)
+    if max_rating is not None:
+        stmt = stmt.where(Card.rating <= max_rating)
+
+    query_text = q.strip()
+    if query_text:
+        like_pattern = f"%{query_text}%"
+        tag_match_subq = (
+            select(CardTag.card_id)
+            .join(Tag, Tag.id == CardTag.tag_id)
+            .where(Tag.name.ilike(like_pattern))
+        )
+        stmt = stmt.where(
+            or_(
+                Card.name.ilike(like_pattern),
+                Card.description.ilike(like_pattern),
+                Card.creator.ilike(like_pattern),
+                Card.id.in_(tag_match_subq),
+            )
+        )
+
+    sort_col_map = {
+        "updated_at": Card.updated_at,
+        "created_at": Card.created_at,
+        "rating": Card.rating,
+        "name": func.lower(Card.name),
+    }
+    sort_col = sort_col_map.get(sort_by, Card.updated_at)
+    order_expr = sort_col.asc() if sort_order == "asc" else sort_col.desc()
+    stmt = stmt.order_by(order_expr, Card.created_at.desc())
+
+    all_matching = db.execute(stmt).scalars().all()
+    total = len(all_matching)
+    offset = max(page - 1, 0) * page_size
+    paged = all_matching[offset : offset + page_size]
+
+    return CardListResponse(
+        items=[card_to_summary(card) for card in paged],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+def get_card_detail(db: Session, card_id: str) -> CardDetail | None:
+    card = _load_card_with_relations(db, card_id)
+    if card is None:
+        return None
+    return card_to_detail(card)
+
+
+def update_card(db: Session, card_id: str, payload: CardUpdate) -> CardDetail | None:
+    card = _load_card_with_relations(db, card_id)
+    if card is None:
+        return None
+
+    if payload.name is not None:
+        card.name = payload.name.strip()
+        if isinstance(card.card_data, dict):
+            updated_data = dict(card.card_data)
+            if isinstance(updated_data.get("data"), dict):
+                inner = dict(updated_data["data"])
+                inner["name"] = card.name
+                updated_data["data"] = inner
+            if "name" in updated_data:
+                updated_data["name"] = card.name
+            card.card_data = updated_data
+
+    if payload.platform_support is not None:
+        card.platform_support = payload.platform_support
+
+    if payload.rating is not None:
+        clamped = round(max(0.0, min(5.0, float(payload.rating))) * 2.0) / 2.0
+        card.rating = clamped
+
+    if payload.tags is not None:
+        existing_sources = {
+            ct.tag.name.lower(): ct.source
+            for ct in card.card_tags
+            if ct.tag is not None
+        }
+        card.card_tags.clear()
+        db.flush()
+
+        seen_ids: set[int] = set()
+        cleaned_names: list[str] = []
+        for raw_name in payload.tags:
+            cleaned = raw_name.strip()
+            if not cleaned:
+                continue
+            tag = _get_or_create_tag(db, cleaned)
+            if tag.id in seen_ids:
+                continue
+            seen_ids.add(tag.id)
+            cleaned_names.append(tag.name)
+            source = existing_sources.get(tag.name.lower(), "manual")
+            db.add(CardTag(card_id=card.id, tag_id=tag.id, source=source))
+
+        # Keep embedded card_data.data.tags synchronized
+        if isinstance(card.card_data, dict):
+            updated_data = dict(card.card_data)
+            if isinstance(updated_data.get("data"), dict):
+                inner = dict(updated_data["data"])
+                inner["tags"] = cleaned_names
+                updated_data["data"] = inner
+            elif "tags" in updated_data:
+                updated_data["tags"] = cleaned_names
+            card.card_data = updated_data
+
+    card.updated_at = _utcnow()
+    db.commit()
+    loaded = _load_card_with_relations(db, card_id)
+    assert loaded is not None
+    return card_to_detail(loaded)
+
+
+def apply_editor_payload_to_card_data(
+    existing_data: dict[str, Any] | None,
+    payload: CardContentUpdate,
+    synced_tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Merge deep editor fields into existing V2/V3 card_data while preserving unknown extension keys."""
+    base = copy.deepcopy(payload.card_data if payload.card_data is not None else (existing_data or {}))
+    if not isinstance(base, dict):
+        base = {}
+
+    if "data" not in base or not isinstance(base.get("data"), dict):
+        # Promote legacy V1 card structure into V2 envelope while keeping existing top-level keys
+        inner: dict[str, Any] = {
+            "name": base.get("name", ""),
+            "description": base.get("description", ""),
+            "personality": base.get("personality", ""),
+            "scenario": base.get("scenario", ""),
+            "first_mes": base.get("first_mes", ""),
+            "mes_example": base.get("mes_example", ""),
+            "creator": base.get("creator", ""),
+            "character_version": base.get("character_version", ""),
+            "creator_notes": base.get("creator_notes", ""),
+            "system_prompt": base.get("system_prompt", ""),
+            "post_history_instructions": base.get("post_history_instructions", ""),
+            "alternate_greetings": base.get("alternate_greetings", []),
+            "tags": base.get("tags", []),
+            "extensions": copy.deepcopy(base.get("extensions")) if isinstance(base.get("extensions"), dict) else {},
+        }
+        base.setdefault("spec", "chara_card_v2")
+        base.setdefault("spec_version", "2.0")
+        base["data"] = inner
+    else:
+        inner = base["data"]
+
+    scalar_fields = (
+        "name",
+        "description",
+        "personality",
+        "scenario",
+        "first_mes",
+        "mes_example",
+        "creator",
+        "character_version",
+        "creator_notes",
+        "system_prompt",
+        "post_history_instructions",
+    )
+    for field in scalar_fields:
+        val = getattr(payload, field)
+        if val is not None:
+            cleaned = val.strip() if field in ("name", "creator", "character_version") else val
+            inner[field] = cleaned
+            if field in ("name", "description", "personality", "scenario", "first_mes", "mes_example") and (
+                field in base or base.get("spec") != "chara_card_v3"
+            ):
+                base[field] = cleaned
+
+    if payload.alternate_greetings is not None:
+        inner["alternate_greetings"] = list(payload.alternate_greetings)
+
+    if payload.character_book is not None:
+        book = copy.deepcopy(payload.character_book)
+        raw_entries = book.get("entries")
+        if isinstance(raw_entries, dict):
+            book["entries"] = list(raw_entries.values())
+        elif not isinstance(raw_entries, list):
+            book["entries"] = []
+        inner["character_book"] = book
+
+    if payload.regex_scripts is not None:
+        extensions = inner.get("extensions")
+        if not isinstance(extensions, dict):
+            extensions = {}
+        extensions["regex_scripts"] = copy.deepcopy(payload.regex_scripts)
+        inner["extensions"] = extensions
+
+    if synced_tags is not None:
+        inner["tags"] = list(synced_tags)
+        if "tags" in base:
+            base["tags"] = list(synced_tags)
+
+    base["data"] = inner
+    return base
+
+
+def save_card_content(
+    db: Session,
+    card_id: str,
+    payload: CardContentUpdate,
+) -> CardDetail | None:
+    from app.services.version_service import create_version_snapshot
+
+    card = _load_card_with_relations(db, card_id)
+    if card is None:
+        return None
+
+    synced_tags: list[str] | None = None
+    if payload.tags is not None:
+        existing_sources = {
+            ct.tag.name.lower(): ct.source
+            for ct in card.card_tags
+            if ct.tag is not None
+        }
+        card.card_tags.clear()
+        db.flush()
+        seen_ids: set[int] = set()
+        cleaned_names: list[str] = []
+        for raw_name in payload.tags:
+            cleaned = raw_name.strip()
+            if not cleaned:
+                continue
+            tag = _get_or_create_tag(db, cleaned)
+            if tag.id in seen_ids:
+                continue
+            seen_ids.add(tag.id)
+            cleaned_names.append(tag.name)
+            db.add(
+                CardTag(
+                    card_id=card.id,
+                    tag_id=tag.id,
+                    source=existing_sources.get(tag.name.lower(), "manual"),
+                )
+            )
+        synced_tags = cleaned_names
+
+    merged_data = apply_editor_payload_to_card_data(card.card_data, payload, synced_tags=synced_tags)
+    inner = merged_data.get("data") if isinstance(merged_data.get("data"), dict) else merged_data
+
+    card.card_data = merged_data
+    card.name = str(inner.get("name") or card.name).strip()[:255] or card.name
+    card.description = str(inner.get("description") or "")
+    card.creator = str(inner.get("creator") or "").strip()[:255]
+    if payload.platform_support is not None:
+        card.platform_support = payload.platform_support
+    if payload.rating is not None:
+        card.rating = round(max(0.0, min(5.0, float(payload.rating))) * 2.0) / 2.0
+    card.updated_at = _utcnow()
+    db.flush()
+
+    if payload.create_version:
+        create_version_snapshot(db, card, note=payload.version_note or "编辑器保存快照")
+
+    db.commit()
+    loaded = _load_card_with_relations(db, card_id)
+    assert loaded is not None
+    return card_to_detail(loaded)
+
+
+def replace_card_avatar(
+    db: Session,
+    settings: Settings,
+    card_id: str,
+    raw_bytes: bytes,
+) -> CardDetail | None:
+    card = _load_card_with_relations(db, card_id)
+    if card is None:
+        return None
+
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            converted = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+            out_buf = BytesIO()
+            converted.save(out_buf, format="PNG")
+            png_bytes = out_buf.getvalue()
+    except Exception as exc:
+        raise CardParseError(f"无法解析上传的头像图片: {exc}") from exc
+
+    settings.avatars_dir.mkdir(parents=True, exist_ok=True)
+    new_rel = f"avatars/{card.id}_{uuid.uuid4().hex[:8]}.png"
+    (settings.data_dir / new_rel).write_bytes(png_bytes)
+
+    old_rel = card.avatar_path
+    card.avatar_path = new_rel
+    card.file_size = len(png_bytes)
+    card.updated_at = _utcnow()
+    db.flush()
+
+    # Clean up old avatar only if no version snapshot references it
+    if old_rel and old_rel != new_rel:
+        used_by_ver = db.execute(
+            select(CardVersion.id).where(CardVersion.avatar_path == old_rel)
+        ).first()
+        used_by_other = db.execute(
+            select(Card.id).where(Card.id != card.id, Card.avatar_path == old_rel)
+        ).first()
+        if used_by_ver is None and used_by_other is None:
+            old_full = settings.data_dir / old_rel
+            if old_full.exists() and old_full.is_file():
+                old_full.unlink(missing_ok=True)
+
+    db.commit()
+    loaded = _load_card_with_relations(db, card_id)
+    assert loaded is not None
+    return card_to_detail(loaded)
+
+
+def soft_delete_cards(db: Session, card_ids: list[str]) -> tuple[int, list[str]]:
+    now = _utcnow()
+    affected = 0
+    skipped: list[str] = []
+    for cid in card_ids:
+        card = db.get(Card, cid)
+        if card is None or card.is_deleted:
+            skipped.append(cid)
+            continue
+        card.is_deleted = True
+        card.deleted_at = now
+        card.updated_at = now
+        affected += 1
+    db.commit()
+    return affected, skipped
+
+
+def restore_cards(db: Session, card_ids: list[str]) -> tuple[int, list[str]]:
+    now = _utcnow()
+    affected = 0
+    skipped: list[str] = []
+    for cid in card_ids:
+        card = db.get(Card, cid)
+        if card is None or not card.is_deleted:
+            skipped.append(cid)
+            continue
+        card.is_deleted = False
+        card.deleted_at = None
+        card.updated_at = now
+        affected += 1
+    db.commit()
+    return affected, skipped
+
+
+def _delete_avatar_files_for_card(db: Session, settings: Settings, card: Card) -> None:
+    candidate_paths: set[str] = set()
+    if card.avatar_path:
+        candidate_paths.add(card.avatar_path)
+    for ver in card.versions:
+        if ver.avatar_path:
+            candidate_paths.add(ver.avatar_path)
+
+    for rel_path in candidate_paths:
+        # Check if any other card still references this file
+        other_card = db.execute(
+            select(Card.id).where(Card.id != card.id, Card.avatar_path == rel_path)
+        ).first()
+        if other_card is not None:
+            continue
+        full_path = settings.data_dir / rel_path
+        if full_path.exists() and full_path.is_file():
+            full_path.unlink(missing_ok=True)
+
+
+def permanent_delete_cards(
+    db: Session,
+    settings: Settings,
+    card_ids: list[str],
+) -> tuple[int, list[str]]:
+    affected = 0
+    skipped: list[str] = []
+    for cid in card_ids:
+        card = _load_card_with_relations(db, cid)
+        if card is None:
+            skipped.append(cid)
+            continue
+        _delete_avatar_files_for_card(db, settings, card)
+        db.delete(card)
+        affected += 1
+    db.commit()
+    return affected, skipped
+
+
+def empty_trash(db: Session, settings: Settings) -> int:
+    trashed = db.execute(select(Card.id).where(Card.is_deleted.is_(True))).scalars().all()
+    if not trashed:
+        return 0
+    affected, _ = permanent_delete_cards(db, settings, list(trashed))
+    return affected
+
+
+def export_card_bytes(
+    db: Session,
+    settings: Settings,
+    card_id: str,
+    fmt: str = "png",
+) -> tuple[bytes, str, str] | None:
+    card = db.get(Card, card_id)
+    if card is None:
+        return None
+    safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_", " ") else "_" for ch in card.name).strip() or "character"
+    card_json = card.card_data or {"name": card.name, "description": card.description}
+
+    if fmt == "json":
+        payload = json.dumps(card_json, ensure_ascii=False, indent=2).encode("utf-8")
+        return payload, f"{safe_name}.json", "application/json; charset=utf-8"
+
+    if card.avatar_path and (settings.data_dir / card.avatar_path).exists():
+        base_png = (settings.data_dir / card.avatar_path).read_bytes()
+    else:
+        base_png = build_placeholder_png(card.name)
+
+    exported_png = embed_card_in_png(base_png, card_json)
+    return exported_png, f"{safe_name}.png", "image/png"
+
+
+def get_avatar_path(db: Session, settings: Settings, card_id: str) -> Path | None:
+    card = db.get(Card, card_id)
+    if card is None or not card.avatar_path:
+        return None
+    full_path = settings.data_dir / card.avatar_path
+    if not full_path.exists():
+        return None
+    return full_path

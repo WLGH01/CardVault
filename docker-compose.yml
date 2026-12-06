@@ -1,0 +1,23 @@
+services:
+  cardvault:
+    image: ghcr.io/wlgh01/cardvault:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cardvault
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - PUID=99
+      - PGID=100
+      - UMASK=022
+      - TZ=Asia/Shanghai
+      - CARDVAULT_PORT=8000
+      - CARDVAULT_DATA_DIR=/app/data
+      # Optional: specify a fixed X-API-Key; if omitted, auto-generated into /app/data/.api_key
+      # - CARDVAULT_API_KEY=your-secret-api-key
+    volumes:
+      # Local development mapping; on Unraid use:
+      # - /mnt/user/appdata/cardvault:/app/data
+      - ./data:/app/data

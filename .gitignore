@@ -1,0 +1,27 @@
+# Python / Backend
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Persistent data & SQLite
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.api_key
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

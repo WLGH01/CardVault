@@ -1,0 +1,11 @@
+{
+  "display_name": "CardVault Sync",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "CardVault",
+  "version": "0.3.0",
+  "homePage": "https://github.com/WLGH01/CardVault"
+}

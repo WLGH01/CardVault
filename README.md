@@ -1,0 +1,66 @@
+# CardVault — 角色卡中央仓库与双端同步管理系统
+
+自托管角色卡中央仓库，面向 **Unraid (Docker)** 单容器轻量部署，支持 SillyTavern（酒馆）与 RP-Hub 双端同步管理。
+
+## 项目状态：Phase 1–4 全部完成
+
+已完成功能：
+- **Phase 1（基础架构与核心仓库）**
+  - FastAPI + SQLite WAL + SQLAlchemy 2.0 + Alembic 全阶段数据表建模。
+  - 无损 PNG V2/V3 (`chara`/`ccv3`) & JSON 解析重嵌入、酒馆内嵌标签自动提取、仓库组合筛选、回收站与预设仓储。
+- **Phase 2（创作、娱乐与安全迁移）**
+  - **深度编辑器 (`/editor/:cardId`)**：概览/基础设定（含头像更换、备用开场白排序）、内嵌世界书、正则脚本（含实时预览测试台）、直接保存或创建新版本快照。
+  - **版本历史快照**：时间线预览、手动创建快照、一键回退（回退前自动创建保护性快照）。
+  - **随机抽卡 (`/gacha`)**：分池/标签/评分筛选、Framer Motion 洗牌 + 3D 翻牌揭示及快捷推送双端。
+  - **全量单文件备份恢复 (`/settings`)**：导出 `.cvbak`、SHA-256 校验预览与自动保护快照前置的全量恢复。
+- **Phase 3（双端同步与调度中心）**
+  - **三栏拖拽调度界面 (`/sync`)**：基于 `@dnd-kit/core` 实现仓库卡池向 SillyTavern 与 RP-Hub 已部署区的拖拽部署、批量加入与批量安全移除（默认保留仓库本体，可选同时移入回收站）。
+  - **SillyTavern 配套插件 ([st-extension](st-extension/README.md))**：上报本地角色卡与标签、轮询执行部署/删除/拉取队列、一键推送本地未入库卡片。
+  - **RP-Hub 接口契约与适配器 ([rphub-integration](rphub-integration/README.md))**：标准化 `/api/sync/list`、`/api/sync/import`、`/api/sync/delete` 规范与即插即用 Node.js 适配器。
+- **Phase 4（AI 辅助改卡引擎）**
+  - **AI 接口与全局提示词配置 (`/settings`)**：支持标准 OpenAI 兼容 API（含模型列表拉取/测试）与 Google Antigravity ACP（Bridge / 本机 `agy` stdio），提供独立的全局提示词模板管理区。
+  - **编辑器内 AI 协同与 Diff 确认 (`/editor/:cardId`)**：按设定/世界书/正则范围唤起 AI 助手，自动注入全局提示词，展示字段级 Unified Diff 对比视图，确认应用前自动创建「AI 修改前自动快照」。
+- **容器化部署 (Unraid Ready)**
+  - 多阶段 `Dockerfile`、`docker-compose.yml`、兼容 `PUID=99`/`PGID=100` 的 `docker/entrypoint.sh`，所有持久化数据统一落盘 `/app/data`。
+
+## 本地开发启动
+
+### 1. 后端
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+
+### 2. 前端
+```powershell
+cd frontend
+npm run dev
+```
+访问 `http://localhost:5173`（`/api` 自动代理至 `127.0.0.1:8000`）。
+
+## 运行测试
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest tests -v
+```
+
+## Docker / Unraid 部署
+
+### 方式一：直接拉取 GitHub Container Registry 预构建镜像（推荐）
+每次推送 `main` 分支都会通过 [GitHub Actions](.github/workflows/docker-publish.yml) 自动构建多架构镜像（`linux/amd64` + `linux/arm64`）并发布到 GHCR：
+
+```bash
+docker pull ghcr.io/wlgh01/cardvault:latest
+docker run -d --name cardvault -p 8000:8000 \
+  -e PUID=99 -e PGID=100 -e TZ=Asia/Shanghai \
+  -v /mnt/user/appdata/cardvault:/app/data \
+  ghcr.io/wlgh01/cardvault:latest
+```
+
+> **注意**：首次发布后 GHCR 包默认可能是 `Private`，若需要 Unraid 匿名直接拉取，请前往 GitHub 个人主页 -> **Packages -> cardvault -> Package settings -> Change visibility -> Public**。
+
+### 方式二：本地源码构建（Compose）
+```bash
+docker compose up -d --build
+```
+Unraid 建议将容器内 `/app/data` 映射至 `/mnt/user/appdata/cardvault`，默认端口 `8000`。

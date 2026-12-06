@@ -1,0 +1,40 @@
+/* CardVault Sync Extension Styles */
+#cardvault_sync_settings .cv-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#cardvault_sync_settings .cv-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+#cardvault_sync_settings .cv-label {
+  font-size: 12px;
+  opacity: 0.85;
+  margin-bottom: 2px;
+  display: block;
+}
+
+#cardvault_sync_settings .cv-status {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+}
+
+#cardvault_sync_settings .cv-log {
+  max-height: 140px;
+  overflow-y: auto;
+  font-family: monospace;
+  font-size: 11px;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  white-space: pre-wrap;
+}

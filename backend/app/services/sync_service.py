@@ -1,0 +1,880 @@
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.config import Settings, ensure_data_dirs, resolve_api_key
+from app.db.models import Card, CardTag, SyncCommand, SyncMapping, SyncTarget, Tag
+from app.schemas import (
+    ExternalReportRequest,
+    ExternalReportResponse,
+    SyncCommandAckRequest,
+    SyncCommandItem,
+    SyncDeployedCard,
+    SyncDeployItemResult,
+    SyncDeployResponse,
+    SyncOverviewResponse,
+    SyncPullResponse,
+    SyncRemoveResponse,
+    SyncTargetConfig,
+    SyncTargetType,
+    SyncTargetUpdate,
+    SyncTestResponse,
+)
+from app.services.card_service import (
+    _get_or_create_tag,
+    card_to_summary,
+    export_card_bytes,
+    import_card_file,
+    soft_delete_cards,
+)
+
+ONLINE_HEARTBEAT_WINDOW = timedelta(seconds=120)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _mask_secret(secret: str) -> str:
+    if not secret:
+        return ""
+    if len(secret) <= 6:
+        return "*" * len(secret)
+    return f"{secret[:4]}••••{secret[-4:]}"
+
+
+def ensure_default_targets(db: Session) -> dict[str, SyncTarget]:
+    defaults = (
+        ("sillytavern", "SillyTavern 插件"),
+        ("rphub", "RP-Hub 服务端"),
+    )
+    existing = {t.type: t for t in db.execute(select(SyncTarget)).scalars().all()}
+    changed = False
+    now = _utcnow()
+    for t_type, default_name in defaults:
+        if t_type not in existing:
+            target = SyncTarget(
+                id=str(uuid.uuid4()),
+                type=t_type,
+                name=default_name,
+                endpoint_url="",
+                api_key="",
+                status="offline",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(target)
+            existing[t_type] = target
+            changed = True
+    if changed:
+        db.commit()
+        for t in existing.values():
+            db.refresh(t)
+    return existing
+
+
+def rotate_api_key(settings: Settings) -> str:
+    ensure_data_dirs(settings)
+    new_key = f"cv_{secrets.token_hex(24)}"
+    settings.api_key_file.write_text(new_key, encoding="utf-8")
+    settings.api_key = new_key
+    return new_key
+
+
+def _compute_target_status(target: SyncTarget) -> str:
+    if target.type == "sillytavern":
+        last = _as_utc(target.last_sync_at)
+        if target.status == "online" and last is not None and (_utcnow() - last) <= ONLINE_HEARTBEAT_WINDOW:
+            return "online"
+        return "offline"
+    return target.status
+
+
+def _build_target_config(db: Session, target: SyncTarget) -> SyncTargetConfig:
+    deployed_count = db.execute(
+        select(func.count(func.distinct(SyncMapping.card_id)))
+        .join(Card, Card.id == SyncMapping.card_id)
+        .where(SyncMapping.target_id == target.id, Card.is_deleted.is_(False))
+    ).scalar_one()
+
+    pending_commands = db.execute(
+        select(func.count(SyncCommand.id)).where(
+            SyncCommand.target_id == target.id, SyncCommand.status == "pending"
+        )
+    ).scalar_one()
+
+    return SyncTargetConfig(
+        id=target.id,
+        type=target.type,  # type: ignore[arg-type]
+        name=target.name,
+        endpoint_url=target.endpoint_url,
+        has_api_key=bool(target.api_key),
+        api_key_preview=_mask_secret(target.api_key),
+        status=_compute_target_status(target),
+        last_sync_at=target.last_sync_at,
+        deployed_count=int(deployed_count),
+        pending_commands=int(pending_commands),
+    )
+
+
+def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
+    mappings = (
+        db.execute(
+            select(SyncMapping)
+            .join(Card, Card.id == SyncMapping.card_id)
+            .options(
+                selectinload(SyncMapping.card)
+                .selectinload(Card.card_tags)
+                .selectinload(CardTag.tag),
+                selectinload(SyncMapping.card)
+                .selectinload(Card.sync_mappings)
+                .selectinload(SyncMapping.target),
+                selectinload(SyncMapping.card).selectinload(Card.versions),
+            )
+            .where(SyncMapping.target_id == target_id, Card.is_deleted.is_(False))
+            .order_by(SyncMapping.synced_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+
+    out: list[SyncDeployedCard] = []
+    for m in mappings:
+        state = "pending" if m.remote_id.startswith("pending:") else "synced"
+        out.append(
+            SyncDeployedCard(
+                mapping_id=m.id,
+                card_id=m.card_id,
+                remote_id=m.remote_id,
+                sync_state=state,
+                synced_at=m.synced_at,
+                card=card_to_summary(m.card),
+            )
+        )
+    return out
+
+
+def get_sync_overview(db: Session, settings: Settings) -> SyncOverviewResponse:
+    targets = ensure_default_targets(db)
+    api_key = resolve_api_key(settings)
+    st_target = targets["sillytavern"]
+    rp_target = targets["rphub"]
+    return SyncOverviewResponse(
+        api_key=api_key,
+        targets=[
+            _build_target_config(db, st_target),
+            _build_target_config(db, rp_target),
+        ],
+        sillytavern_cards=_list_deployed_cards(db, st_target.id),
+        rphub_cards=_list_deployed_cards(db, rp_target.id),
+    )
+
+
+def update_sync_target(
+    db: Session,
+    target_type: SyncTargetType,
+    payload: SyncTargetUpdate,
+) -> SyncTargetConfig:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    if payload.name is not None:
+        target.name = payload.name.strip()
+    if payload.endpoint_url is not None:
+        target.endpoint_url = payload.endpoint_url.strip().rstrip("/")
+    if payload.api_key is not None and payload.api_key.strip():
+        target.api_key = payload.api_key.strip()
+    target.updated_at = _utcnow()
+    db.commit()
+    db.refresh(target)
+    return _build_target_config(db, target)
+
+
+def _upsert_mapping(db: Session, card_id: str, target_id: str, remote_id: str) -> SyncMapping:
+    existing = db.execute(
+        select(SyncMapping).where(
+            SyncMapping.card_id == card_id,
+            SyncMapping.target_id == target_id,
+        )
+    ).scalar_one_or_none()
+    now = _utcnow()
+    if existing is not None:
+        existing.remote_id = remote_id
+        existing.synced_at = now
+        return existing
+    mapping = SyncMapping(
+        id=str(uuid.uuid4()),
+        card_id=card_id,
+        target_id=target_id,
+        remote_id=remote_id,
+        synced_at=now,
+    )
+    db.add(mapping)
+    return mapping
+
+
+def _rphub_headers(target: SyncTarget) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if target.api_key:
+        headers["X-API-Key"] = target.api_key
+    return headers
+
+
+def deploy_cards_to_target(
+    db: Session,
+    settings: Settings,
+    target_type: SyncTargetType,
+    card_ids: list[str],
+    *,
+    http_client: httpx.Client | None = None,
+) -> SyncDeployResponse:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+
+    results: list[SyncDeployItemResult] = []
+    deployed_count = 0
+    failed_count = 0
+    use_direct_http = target_type == "rphub" and bool(target.endpoint_url.strip())
+
+    client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
+    should_close = http_client is None
+    try:
+        for cid in card_ids:
+            card = (
+                db.execute(
+                    select(Card)
+                    .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                    .where(Card.id == cid, Card.is_deleted.is_(False))
+                )
+                .scalar_one_or_none()
+            )
+            if card is None:
+                failed_count += 1
+                results.append(
+                    SyncDeployItemResult(
+                        card_id=cid,
+                        success=False,
+                        mode="direct" if use_direct_http else "queued",
+                        error="角色卡不存在或已移入回收站",
+                    )
+                )
+                continue
+
+            if use_direct_http:
+                exported = export_card_bytes(db, settings, cid, fmt="png")
+                assert exported is not None
+                png_bytes, filename, _ = exported
+                tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
+                body = {
+                    "card_id": card.id,
+                    "name": card.name,
+                    "filename": filename,
+                    "card_data": card.card_data or {},
+                    "tags": tags,
+                    "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+                }
+                try:
+                    resp = client_ctx.post(
+                        f"{target.endpoint_url}/api/sync/import",
+                        headers=_rphub_headers(target),
+                        json=body,
+                    )
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                    resp_json = resp.json() if resp.content else {}
+                    remote_id = str(resp_json.get("remote_id") or card.id)
+                    _upsert_mapping(db, card.id, target.id, remote_id)
+                    target.status = "online"
+                    target.last_sync_at = now
+                    deployed_count += 1
+                    results.append(
+                        SyncDeployItemResult(
+                            card_id=cid,
+                            success=True,
+                            mode="direct",
+                            remote_id=remote_id,
+                        )
+                    )
+                except Exception as exc:
+                    target.status = "error"
+                    failed_count += 1
+                    results.append(
+                        SyncDeployItemResult(
+                            card_id=cid,
+                            success=False,
+                            mode="direct",
+                            error=str(exc),
+                        )
+                    )
+            else:
+                # Queue command for browser-side SillyTavern extension (or unconfigured RP-Hub)
+                pending_cmd = db.execute(
+                    select(SyncCommand).where(
+                        SyncCommand.target_id == target.id,
+                        SyncCommand.card_id == card.id,
+                        SyncCommand.action == "deploy",
+                        SyncCommand.status == "pending",
+                    )
+                ).scalar_one_or_none()
+                if pending_cmd is None:
+                    db.add(
+                        SyncCommand(
+                            id=str(uuid.uuid4()),
+                            target_id=target.id,
+                            card_id=card.id,
+                            action="deploy",
+                            remote_id="",
+                            status="pending",
+                            created_at=now,
+                        )
+                    )
+                existing_map = db.execute(
+                    select(SyncMapping).where(
+                        SyncMapping.card_id == card.id,
+                        SyncMapping.target_id == target.id,
+                    )
+                ).scalar_one_or_none()
+                next_remote = (
+                    existing_map.remote_id
+                    if existing_map and not existing_map.remote_id.startswith("pending:")
+                    else f"pending:{card.id}"
+                )
+                _upsert_mapping(db, card.id, target.id, next_remote)
+                deployed_count += 1
+                results.append(
+                    SyncDeployItemResult(
+                        card_id=cid,
+                        success=True,
+                        mode="queued",
+                        remote_id=next_remote,
+                    )
+                )
+    finally:
+        if should_close:
+            client_ctx.close()
+
+    db.commit()
+    return SyncDeployResponse(
+        target_type=target_type,
+        deployed_count=deployed_count,
+        failed_count=failed_count,
+        results=results,
+    )
+
+
+def remove_cards_from_target(
+    db: Session,
+    target_type: SyncTargetType,
+    card_ids: list[str],
+    *,
+    also_trash: bool = False,
+    http_client: httpx.Client | None = None,
+) -> SyncRemoveResponse:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+
+    mappings = (
+        db.execute(
+            select(SyncMapping).where(
+                SyncMapping.target_id == target.id,
+                SyncMapping.card_id.in_(card_ids),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    use_direct_http = target_type == "rphub" and bool(target.endpoint_url.strip())
+    remote_ids = [
+        m.remote_id for m in mappings if m.remote_id and not m.remote_id.startswith("pending:")
+    ]
+
+    if use_direct_http and (remote_ids or card_ids):
+        client_ctx = http_client if http_client is not None else httpx.Client(timeout=15.0)
+        should_close = http_client is None
+        try:
+            resp = client_ctx.post(
+                f"{target.endpoint_url}/api/sync/delete",
+                headers=_rphub_headers(target),
+                json={"remote_ids": remote_ids, "card_ids": card_ids},
+            )
+            if resp.status_code < 400:
+                target.status = "online"
+                target.last_sync_at = now
+        except Exception:
+            # Do not block local unmapping if remote is temporarily unreachable
+            pass
+        finally:
+            if should_close:
+                client_ctx.close()
+    elif not use_direct_http:
+        # Cancel any pending deploys for these cards and enqueue remove for real remote_ids
+        pending_deploys = (
+            db.execute(
+                select(SyncCommand).where(
+                    SyncCommand.target_id == target.id,
+                    SyncCommand.card_id.in_(card_ids),
+                    SyncCommand.action == "deploy",
+                    SyncCommand.status == "pending",
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for cmd in pending_deploys:
+            cmd.status = "completed"
+            cmd.completed_at = now
+
+        for m in mappings:
+            if m.remote_id and not m.remote_id.startswith("pending:"):
+                db.add(
+                    SyncCommand(
+                        id=str(uuid.uuid4()),
+                        target_id=target.id,
+                        card_id=m.card_id,
+                        action="remove",
+                        remote_id=m.remote_id,
+                        status="pending",
+                        created_at=now,
+                    )
+                )
+
+    removed_count = len(mappings)
+    for m in mappings:
+        db.delete(m)
+    db.commit()
+
+    trashed_count = 0
+    if also_trash:
+        trashed_count, _ = soft_delete_cards(db, card_ids)
+
+    return SyncRemoveResponse(
+        removed_count=removed_count,
+        trashed_count=trashed_count,
+        mode="direct" if use_direct_http else "queued",
+    )
+
+
+def test_target_connection(
+    db: Session,
+    target_type: SyncTargetType,
+    *,
+    http_client: httpx.Client | None = None,
+) -> SyncTestResponse:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+
+    if target_type == "sillytavern":
+        status = _compute_target_status(target)
+        reachable = status == "online"
+        msg = (
+            "SillyTavern 插件在线，心跳正常"
+            if reachable
+            else "等待 SillyTavern 插件心跳（请在酒馆扩展面板填写 CardVault 地址与 X-API-Key 并开启轮询）"
+        )
+        return SyncTestResponse(
+            target_type=target_type,
+            status=status,
+            reachable=reachable,
+            message=msg,
+        )
+
+    if not target.endpoint_url.strip():
+        return SyncTestResponse(
+            target_type=target_type,
+            status="offline",
+            reachable=False,
+            message="请先配置 RP-Hub 服务端地址",
+        )
+
+    client_ctx = http_client if http_client is not None else httpx.Client(timeout=10.0)
+    should_close = http_client is None
+    try:
+        resp = client_ctx.get(
+            f"{target.endpoint_url}/api/sync/list",
+            headers=_rphub_headers(target),
+        )
+        if resp.status_code >= 400:
+            target.status = "error"
+            db.commit()
+            return SyncTestResponse(
+                target_type=target_type,
+                status="error",
+                reachable=False,
+                message=f"RP-Hub 返回 HTTP {resp.status_code}",
+            )
+        payload = resp.json() if resp.content else {}
+        remote_cards = payload.get("cards") if isinstance(payload, dict) else []
+        count = len(remote_cards) if isinstance(remote_cards, list) else 0
+        target.status = "online"
+        target.last_sync_at = _utcnow()
+        db.commit()
+        return SyncTestResponse(
+            target_type=target_type,
+            status="online",
+            reachable=True,
+            message=f"连接成功，RP-Hub 当前共有 {count} 张角色卡",
+            remote_card_count=count,
+        )
+    except Exception as exc:
+        target.status = "error"
+        db.commit()
+        return SyncTestResponse(
+            target_type=target_type,
+            status="error",
+            reachable=False,
+            message=f"连接 RP-Hub 失败: {exc}",
+        )
+    finally:
+        if should_close:
+            client_ctx.close()
+
+
+def pull_from_target(
+    db: Session,
+    settings: Settings,
+    target_type: SyncTargetType,
+    *,
+    http_client: httpx.Client | None = None,
+) -> SyncPullResponse:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+
+    if target_type == "sillytavern" or not target.endpoint_url.strip():
+        cmd = SyncCommand(
+            id=str(uuid.uuid4()),
+            target_id=target.id,
+            card_id=None,
+            action="pull_all",
+            remote_id="",
+            status="pending",
+            created_at=now,
+        )
+        db.add(cmd)
+        db.commit()
+        return SyncPullResponse(
+            target_type=target_type,
+            mode="queued",
+            queued_command_id=cmd.id,
+            message="已加入同步队列，等待客户端插件拉取并上报本地角色卡",
+        )
+
+    client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
+    should_close = http_client is None
+    try:
+        resp = client_ctx.get(
+            f"{target.endpoint_url}/api/sync/list",
+            headers=_rphub_headers(target),
+        )
+        if resp.status_code >= 400:
+            target.status = "error"
+            db.commit()
+            return SyncPullResponse(
+                target_type=target_type,
+                mode="direct",
+                message=f"拉取失败: HTTP {resp.status_code}",
+            )
+        payload = resp.json() if resp.content else {}
+    finally:
+        if should_close:
+            client_ctx.close()
+
+    remote_cards = payload.get("cards") if isinstance(payload, dict) else []
+    if not isinstance(remote_cards, list):
+        remote_cards = []
+
+    matched_count = 0
+    imported_count = 0
+    for item in remote_cards:
+        if not isinstance(item, dict):
+            continue
+        remote_id = str(item.get("remote_id") or item.get("uuid") or item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not remote_id and not name:
+            continue
+
+        card: Card | None = None
+        if remote_id:
+            existing_map = db.execute(
+                select(SyncMapping).where(
+                    SyncMapping.target_id == target.id,
+                    SyncMapping.remote_id == remote_id,
+                )
+            ).scalar_one_or_none()
+            if existing_map is not None:
+                card = db.get(Card, existing_map.card_id)
+
+        if card is None and item.get("card_id"):
+            card = db.get(Card, str(item["card_id"]))
+
+        if card is None and name:
+            card = db.execute(
+                select(Card).where(Card.is_deleted.is_(False), func.lower(Card.name) == name.lower())
+            ).scalars().first()
+
+        if card is not None and not card.is_deleted:
+            _upsert_mapping(db, card.id, target.id, remote_id or card.id)
+            matched_count += 1
+        else:
+            raw_bytes: bytes | None = None
+            filename = f"{name or remote_id or 'rphub_card'}.json"
+            if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                raw_bytes = base64.b64decode(item["png_base64"])
+                filename = f"{name or remote_id}.png"
+            elif isinstance(item.get("card_data"), dict):
+                raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
+
+            if raw_bytes is not None:
+                tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+                imp = import_card_file(
+                    db,
+                    settings,
+                    filename,
+                    raw_bytes,
+                    platform_support="rphub",
+                    extra_tags=[str(t) for t in tags if isinstance(t, str)],
+                )
+                if imp.success and imp.card is not None:
+                    _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+                    imported_count += 1
+
+    target.status = "online"
+    target.last_sync_at = now
+    db.commit()
+    return SyncPullResponse(
+        target_type=target_type,
+        mode="direct",
+        matched_count=matched_count,
+        imported_count=imported_count,
+        message=f"已完成 RP-Hub 同步：匹配 {matched_count} 张，新导入 {imported_count} 张",
+    )
+
+
+# --- External Client Endpoints (SillyTavern Extension / RP-Hub) ---
+
+
+def external_ping(db: Session, target_type: SyncTargetType) -> dict[str, Any]:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+    target.status = "online"
+    target.last_sync_at = now
+    db.commit()
+    return {"ok": True, "target_type": target_type, "last_sync_at": now}
+
+
+def external_report_cards(
+    db: Session,
+    payload: ExternalReportRequest,
+) -> ExternalReportResponse:
+    targets = ensure_default_targets(db)
+    target = targets[payload.target_type]
+    now = _utcnow()
+    target.status = "online"
+    target.last_sync_at = now
+
+    matched_count = 0
+    tags_synced_count = 0
+    unmatched: list[str] = []
+
+    for rc in payload.cards:
+        card: Card | None = None
+        if rc.card_id:
+            card = db.get(Card, rc.card_id)
+        if card is None:
+            existing_map = db.execute(
+                select(SyncMapping).where(
+                    SyncMapping.target_id == target.id,
+                    SyncMapping.remote_id == rc.remote_id,
+                )
+            ).scalar_one_or_none()
+            if existing_map is not None:
+                card = db.get(Card, existing_map.card_id)
+        if card is None:
+            card = db.execute(
+                select(Card).where(
+                    Card.is_deleted.is_(False),
+                    func.lower(Card.name) == rc.name.strip().lower(),
+                )
+            ).scalars().first()
+
+        if card is None or card.is_deleted:
+            unmatched.append(rc.remote_id)
+            continue
+
+        _upsert_mapping(db, card.id, target.id, rc.remote_id)
+        matched_count += 1
+
+        existing_tag_ids = {
+            ct.tag_id
+            for ct in db.execute(select(CardTag).where(CardTag.card_id == card.id)).scalars().all()
+        }
+        for raw_tag in rc.tags:
+            cleaned = raw_tag.strip()
+            if not cleaned:
+                continue
+            tag = _get_or_create_tag(db, cleaned)
+            if tag.id not in existing_tag_ids:
+                db.add(CardTag(card_id=card.id, tag_id=tag.id, source="st_import"))
+                existing_tag_ids.add(tag.id)
+                tags_synced_count += 1
+
+    db.commit()
+    return ExternalReportResponse(
+        matched_count=matched_count,
+        tags_synced_count=tags_synced_count,
+        unmatched_remote_ids=unmatched,
+    )
+
+
+def external_list_pending_commands(
+    db: Session,
+    target_type: SyncTargetType,
+) -> list[SyncCommandItem]:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+    target.status = "online"
+    target.last_sync_at = now
+    db.commit()
+
+    commands = (
+        db.execute(
+            select(SyncCommand)
+            .where(SyncCommand.target_id == target.id, SyncCommand.status == "pending")
+            .order_by(SyncCommand.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    items: list[SyncCommandItem] = []
+    for cmd in commands:
+        card_name = ""
+        tags: list[str] = []
+        dl_png: str | None = None
+        dl_json: str | None = None
+        if cmd.card_id:
+            card = (
+                db.execute(
+                    select(Card)
+                    .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                    .where(Card.id == cmd.card_id)
+                )
+                .scalar_one_or_none()
+            )
+            if card is not None:
+                card_name = card.name
+                tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
+                if cmd.action == "deploy":
+                    dl_png = f"/api/sync/external/cards/{card.id}/download?format=png"
+                    dl_json = f"/api/sync/external/cards/{card.id}/download?format=json"
+        items.append(
+            SyncCommandItem(
+                id=cmd.id,
+                target_type=target_type,
+                card_id=cmd.card_id,
+                action=cmd.action,
+                remote_id=cmd.remote_id,
+                status=cmd.status,
+                card_name=card_name,
+                tags=tags,
+                download_png_url=dl_png,
+                download_json_url=dl_json,
+                created_at=cmd.created_at,
+            )
+        )
+    return items
+
+
+def external_ack_command(
+    db: Session,
+    command_id: str,
+    payload: SyncCommandAckRequest,
+) -> bool:
+    cmd = db.get(SyncCommand, command_id)
+    if cmd is None:
+        return False
+
+    now = _utcnow()
+    cmd.status = payload.status
+    cmd.error_message = payload.error_message
+    cmd.completed_at = now
+
+    target = db.get(SyncTarget, cmd.target_id)
+    if target is not None:
+        target.status = "online"
+        target.last_sync_at = now
+
+    if payload.status == "completed" and cmd.action == "deploy" and cmd.card_id:
+        remote_id = (payload.remote_id or cmd.remote_id or cmd.card_id).strip()
+        _upsert_mapping(db, cmd.card_id, cmd.target_id, remote_id)
+
+    db.commit()
+    return True
+
+
+def external_push_card(
+    db: Session,
+    settings: Settings,
+    *,
+    target_type: SyncTargetType,
+    filename: str,
+    raw_bytes: bytes,
+    remote_id: str,
+    extra_tags: list[str],
+) -> dict[str, Any]:
+    targets = ensure_default_targets(db)
+    target = targets[target_type]
+    now = _utcnow()
+    target.status = "online"
+    target.last_sync_at = now
+
+    # Check if already mapped by remote_id
+    if remote_id:
+        existing_map = db.execute(
+            select(SyncMapping).where(
+                SyncMapping.target_id == target.id,
+                SyncMapping.remote_id == remote_id,
+            )
+        ).scalar_one_or_none()
+        if existing_map is not None:
+            card = db.get(Card, existing_map.card_id)
+            if card is not None and not card.is_deleted:
+                existing_map.synced_at = now
+                db.commit()
+                return {"imported": False, "matched": True, "card_id": card.id, "name": card.name}
+
+    imp = import_card_file(
+        db,
+        settings,
+        filename,
+        raw_bytes,
+        platform_support=target_type,
+        extra_tags=extra_tags,
+    )
+    if not imp.success or imp.card is None:
+        raise ValueError(imp.error or "Failed to import card")
+
+    _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+    db.commit()
+    return {"imported": True, "matched": False, "card_id": imp.card.id, "name": imp.card.name}

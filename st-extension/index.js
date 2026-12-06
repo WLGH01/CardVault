@@ -1,0 +1,403 @@
+// CardVault Sync — SillyTavern Third-Party Extension
+// Communicates with CardVault over X-API-Key to report characters/tags,
+// pull queued deploy/remove/pull_all commands, and push local PNG cards.
+
+const MODULE_NAME = "cardvault_sync";
+const DEFAULT_SETTINGS = Object.freeze({
+  serverUrl: "http://127.0.0.1:8000",
+  apiKey: "",
+  autoPoll: true,
+  pollIntervalSec: 15,
+});
+
+let pollTimer = null;
+let isSyncing = false;
+
+function getContext() {
+  if (typeof globalThis.SillyTavern !== "undefined" && typeof globalThis.SillyTavern.getContext === "function") {
+    return globalThis.SillyTavern.getContext();
+  }
+  return null;
+}
+
+function getSettings() {
+  const ctx = getContext();
+  if (!ctx) return { ...DEFAULT_SETTINGS };
+  ctx.extensionSettings[MODULE_NAME] = ctx.extensionSettings[MODULE_NAME] || {};
+  for (const [key, val] of Object.entries(DEFAULT_SETTINGS)) {
+    if (ctx.extensionSettings[MODULE_NAME][key] === undefined) {
+      ctx.extensionSettings[MODULE_NAME][key] = val;
+    }
+  }
+  return ctx.extensionSettings[MODULE_NAME];
+}
+
+function saveSettings() {
+  const ctx = getContext();
+  if (ctx && typeof ctx.saveSettingsDebounced === "function") {
+    ctx.saveSettingsDebounced();
+  }
+}
+
+function appendLog(message) {
+  const box = document.getElementById("cv_sync_log");
+  if (!box) return;
+  const ts = new Date().toLocaleTimeString();
+  const lines = (box.textContent ? box.textContent.split("\n") : []).slice(-35);
+  lines.push(`[${ts}] ${message}`);
+  box.textContent = lines.join("\n");
+  box.scrollTop = box.scrollHeight;
+}
+
+function setStatus(text) {
+  const el = document.getElementById("cv_sync_status");
+  if (el) el.textContent = text;
+}
+
+function vaultBaseUrl() {
+  const s = getSettings();
+  return String(s.serverUrl || "").trim().replace(/\/+$/, "");
+}
+
+async function vaultFetch(path, options = {}) {
+  const base = vaultBaseUrl();
+  const s = getSettings();
+  if (!base) throw new Error("请先填写 CardVault 服务地址");
+  if (!s.apiKey) throw new Error("请先填写 CardVault X-API-Key");
+
+  const headers = new Headers(options.headers || {});
+  headers.set("X-API-Key", s.apiKey.trim());
+  const resp = await fetch(`${base}${path}`, { ...options, headers });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(`CardVault HTTP ${resp.status}: ${errText.slice(0, 160)}`);
+  }
+  return resp;
+}
+
+function getStHeaders() {
+  const ctx = getContext();
+  if (ctx && typeof ctx.getRequestHeaders === "function") {
+    return ctx.getRequestHeaders();
+  }
+  return { "Content-Type": "application/json" };
+}
+
+function extractCharacterTags(charObj, ctx) {
+  const tags = new Set();
+  const inlineTags = charObj?.data?.tags || charObj?.tags;
+  if (Array.isArray(inlineTags)) {
+    for (const t of inlineTags) {
+      if (typeof t === "string" && t.trim()) tags.add(t.trim());
+    }
+  }
+
+  // SillyTavern tag_map stores { [avatar]: [tagId, ...] } and ctx.tags stores [{ id, name }]
+  const tagMap = ctx?.tagMap || ctx?.extensionSettings?.tag_map || {};
+  const allTagDefs = Array.isArray(ctx?.tags) ? ctx.tags : [];
+  const tagById = new Map(allTagDefs.map((t) => [String(t.id), t.name]));
+  const mappedIds = tagMap[charObj.avatar];
+  if (Array.isArray(mappedIds)) {
+    for (const tid of mappedIds) {
+      const name = tagById.get(String(tid));
+      if (typeof name === "string" && name.trim()) tags.add(name.trim());
+    }
+  }
+  return Array.from(tags);
+}
+
+async function reportLocalCharacters() {
+  const ctx = getContext();
+  const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const payload = {
+    target_type: "sillytavern",
+    cards: characters
+      .filter((c) => c && c.avatar)
+      .map((c) => ({
+        remote_id: String(c.avatar),
+        name: String(c.name || c.avatar.replace(/\.png$/i, "")),
+        tags: extractCharacterTags(c, ctx),
+      })),
+  };
+
+  const resp = await vaultFetch("/api/sync/external/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
+  appendLog(
+    `上报本地角色 ${payload.cards.length} 张：匹配 ${data.matched_count} 张，新增同步标签 ${data.tags_synced_count} 个`,
+  );
+  return data;
+}
+
+async function importPngToSillyTavern(blob, filename) {
+  const form = new FormData();
+  form.append("avatar", blob, filename || "character.png");
+  form.append("file_type", "png");
+
+  const headers = { ...getStHeaders() };
+  delete headers["Content-Type"]; // let browser set multipart boundary
+
+  const resp = await fetch("/api/characters/import", {
+    method: "POST",
+    headers,
+    body: form,
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`酒馆导入失败 HTTP ${resp.status}: ${text.slice(0, 160)}`);
+  }
+  const result = await resp.json().catch(() => ({}));
+  return String(result?.file_name || filename || "");
+}
+
+async function deleteFromSillyTavern(avatarUrl) {
+  const resp = await fetch("/api/characters/delete", {
+    method: "POST",
+    headers: { ...getStHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      avatar_url: avatarUrl,
+      delete_chats: false,
+    }),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`酒馆删除失败 HTTP ${resp.status}: ${text.slice(0, 160)}`);
+  }
+}
+
+async function refreshSillyTavernCharacters() {
+  const ctx = getContext();
+  if (ctx && typeof ctx.getCharacters === "function") {
+    await ctx.getCharacters();
+  }
+}
+
+async function pushUnmatchedLocalCards(unmatchedAvatars) {
+  const ctx = getContext();
+  const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const targets =
+    Array.isArray(unmatchedAvatars) && unmatchedAvatars.length > 0
+      ? characters.filter((c) => c?.avatar && unmatchedAvatars.includes(String(c.avatar)))
+      : characters.filter((c) => c?.avatar);
+
+  let pushed = 0;
+  for (const c of targets) {
+    const avatarFile = String(c.avatar);
+    const pngResp = await fetch(`/characters/${encodeURIComponent(avatarFile)}`, {
+      headers: getStHeaders(),
+    });
+    if (!pngResp.ok) continue;
+    const blob = await pngResp.blob();
+    const tags = extractCharacterTags(c, ctx);
+
+    const form = new FormData();
+    form.append("file", blob, avatarFile);
+    form.append("target_type", "sillytavern");
+    form.append("remote_id", avatarFile);
+    form.append("tags", tags.join(","));
+
+    await vaultFetch("/api/sync/external/push-card", {
+      method: "POST",
+      body: form,
+    });
+    pushed += 1;
+  }
+  appendLog(`已向 CardVault 上传 ${pushed} 张本地角色卡`);
+}
+
+async function ackCommand(commandId, status, remoteId = "", errorMessage = "") {
+  await vaultFetch(`/api/sync/external/commands/${encodeURIComponent(commandId)}/ack`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      status,
+      remote_id: remoteId || null,
+      error_message: errorMessage,
+    }),
+  });
+}
+
+async function pollAndExecuteCommands() {
+  if (isSyncing) return;
+  const s = getSettings();
+  if (!s.serverUrl || !s.apiKey) return;
+
+  isSyncing = true;
+  try {
+    const resp = await vaultFetch("/api/sync/external/commands?target=sillytavern");
+    const commands = await resp.json();
+    setStatus(`在线 · 最近心跳 ${new Date().toLocaleTimeString()}`);
+    if (!Array.isArray(commands) || commands.length === 0) return;
+
+    let needReload = false;
+    for (const cmd of commands) {
+      try {
+        if (cmd.action === "deploy" && cmd.download_png_url) {
+          const dlResp = await vaultFetch(cmd.download_png_url);
+          const pngBlob = await dlResp.blob();
+          const safeName = `${(cmd.card_name || cmd.card_id || "card").replace(/[\\/:*?"<>|]/g, "_")}.png`;
+          const importedAvatar = await importPngToSillyTavern(pngBlob, safeName);
+          await ackCommand(cmd.id, "completed", importedAvatar || safeName);
+          appendLog(`已导入仓库卡片: ${cmd.card_name || cmd.card_id} -> ${importedAvatar || safeName}`);
+          needReload = true;
+        } else if (cmd.action === "remove" && cmd.remote_id) {
+          await deleteFromSillyTavern(cmd.remote_id);
+          await ackCommand(cmd.id, "completed", cmd.remote_id);
+          appendLog(`已从酒馆移除卡片: ${cmd.remote_id}`);
+          needReload = true;
+        } else if (cmd.action === "pull_all") {
+          const report = await reportLocalCharacters();
+          if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
+            await pushUnmatchedLocalCards(report.unmatched_remote_ids);
+          }
+          await ackCommand(cmd.id, "completed");
+        } else {
+          await ackCommand(cmd.id, "failed", "", `Unsupported command: ${cmd.action}`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await ackCommand(cmd.id, "failed", "", msg).catch(() => {});
+        appendLog(`执行指令 ${cmd.id} 失败: ${msg}`);
+      }
+    }
+
+    if (needReload) {
+      await refreshSillyTavernCharacters();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(`连接异常: ${msg}`);
+  } finally {
+    isSyncing = false;
+  }
+}
+
+function restartPollingTimer() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  const s = getSettings();
+  if (s.autoPoll) {
+    const intervalMs = Math.max(5, Number(s.pollIntervalSec) || 15) * 1000;
+    pollTimer = setInterval(() => {
+      void pollAndExecuteCommands();
+    }, intervalMs);
+  }
+}
+
+function mountSettingsUi() {
+  const container = document.getElementById("extensions_settings");
+  if (!container || document.getElementById("cardvault_sync_settings")) return;
+
+  const s = getSettings();
+  const wrapper = document.createElement("div");
+  wrapper.id = "cardvault_sync_settings";
+  wrapper.className = "inline-drawer";
+  wrapper.innerHTML = `
+    <div class="inline-drawer-toggle inline-drawer-header">
+      <b>CardVault 中央仓库同步</b>
+      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content cv-sync-card">
+      <div id="cv_sync_status" class="cv-status">未连接</div>
+      <div>
+        <label class="cv-label" for="cv_server_url">CardVault 服务地址</label>
+        <input id="cv_server_url" type="text" class="text_pole" placeholder="http://192.168.1.10:8000" />
+      </div>
+      <div>
+        <label class="cv-label" for="cv_api_key">X-API-Key 鉴权密钥</label>
+        <input id="cv_api_key" type="password" class="text_pole" placeholder="cv_..." />
+      </div>
+      <div class="cv-row">
+        <label class="checkbox_label">
+          <input id="cv_auto_poll" type="checkbox" />
+          <span>开启自动轮询同步</span>
+        </label>
+        <label class="cv-label" style="margin:0;">间隔(秒)</label>
+        <input id="cv_poll_sec" type="number" min="5" max="300" class="text_pole" style="width:72px;" />
+      </div>
+      <div class="cv-row">
+        <button id="cv_btn_test" class="menu_button" type="button">测试连接</button>
+        <button id="cv_btn_report" class="menu_button" type="button">上报卡片与标签</button>
+        <button id="cv_btn_pull" class="menu_button" type="button">拉取同步队列</button>
+        <button id="cv_btn_push_all" class="menu_button" type="button">推送本地卡至仓库</button>
+      </div>
+      <div id="cv_sync_log" class="cv-log">CardVault Sync 就绪。</div>
+    </div>
+  `;
+  container.appendChild(wrapper);
+
+  const urlInput = document.getElementById("cv_server_url");
+  const keyInput = document.getElementById("cv_api_key");
+  const autoPollInput = document.getElementById("cv_auto_poll");
+  const pollSecInput = document.getElementById("cv_poll_sec");
+
+  urlInput.value = s.serverUrl;
+  keyInput.value = s.apiKey;
+  autoPollInput.checked = Boolean(s.autoPoll);
+  pollSecInput.value = String(s.pollIntervalSec);
+
+  urlInput.addEventListener("input", () => {
+    s.serverUrl = urlInput.value.trim();
+    saveSettings();
+  });
+  keyInput.addEventListener("input", () => {
+    s.apiKey = keyInput.value.trim();
+    saveSettings();
+  });
+  autoPollInput.addEventListener("change", () => {
+    s.autoPoll = autoPollInput.checked;
+    saveSettings();
+    restartPollingTimer();
+  });
+  pollSecInput.addEventListener("change", () => {
+    s.pollIntervalSec = Math.max(5, Number(pollSecInput.value) || 15);
+    saveSettings();
+    restartPollingTimer();
+  });
+
+  document.getElementById("cv_btn_test").addEventListener("click", async () => {
+    try {
+      await vaultFetch("/api/sync/external/ping?target=sillytavern");
+      setStatus("连接成功 · 在线");
+      appendLog("连接 CardVault 成功！");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus(`连接失败: ${msg}`);
+      appendLog(`连接失败: ${msg}`);
+    }
+  });
+
+  document.getElementById("cv_btn_report").addEventListener("click", async () => {
+    try {
+      await reportLocalCharacters();
+    } catch (err) {
+      appendLog(`上报失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  document.getElementById("cv_btn_pull").addEventListener("click", async () => {
+    await pollAndExecuteCommands();
+  });
+
+  document.getElementById("cv_btn_push_all").addEventListener("click", async () => {
+    try {
+      const report = await reportLocalCharacters();
+      await pushUnmatchedLocalCards(report.unmatched_remote_ids);
+    } catch (err) {
+      appendLog(`推送失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+}
+
+if (typeof globalThis.jQuery === "function") {
+  globalThis.jQuery(() => {
+    mountSettingsUi();
+    restartPollingTimer();
+    void pollAndExecuteCommands();
+  });
+}
