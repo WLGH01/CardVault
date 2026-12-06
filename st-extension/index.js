@@ -302,31 +302,35 @@ function mountSettingsUi() {
       <b>CardVault 中央仓库同步</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
-    <div class="inline-drawer-content cv-sync-card">
-      <div id="cv_sync_status" class="cv-status">未连接</div>
-      <div>
-        <label class="cv-label" for="cv_server_url">CardVault 服务地址</label>
-        <input id="cv_server_url" type="text" class="text_pole" placeholder="http://192.168.1.10:8000" />
+    <div class="inline-drawer-content">
+      <div class="cv-sync-card">
+        <div id="cv_sync_status" class="cv-status">未连接</div>
+        <div>
+          <label class="cv-label" for="cv_server_url">CardVault 服务地址</label>
+          <input id="cv_server_url" type="text" class="text_pole" placeholder="http://192.168.1.10:8000" />
+        </div>
+        <div>
+          <label class="cv-label" for="cv_api_key">X-API-Key 鉴权密钥</label>
+          <input id="cv_api_key" type="password" class="text_pole" placeholder="cv_..." />
+        </div>
+        <div class="cv-row">
+          <label class="checkbox_label">
+            <input id="cv_auto_poll" type="checkbox" />
+            <span>开启自动轮询同步</span>
+          </label>
+          <div class="cv-poll-interval">
+            <label class="cv-label" style="margin:0;">间隔(秒)</label>
+            <input id="cv_poll_sec" type="number" min="5" max="300" class="text_pole" style="width:72px;" />
+          </div>
+        </div>
+        <div class="cv-btn-grid">
+          <button id="cv_btn_test" class="menu_button" type="button">测试连接</button>
+          <button id="cv_btn_report" class="menu_button" type="button">上报卡片与标签</button>
+          <button id="cv_btn_pull" class="menu_button" type="button">拉取同步队列</button>
+          <button id="cv_btn_push_all" class="menu_button" type="button">推送本地卡至仓库</button>
+        </div>
+        <div id="cv_sync_log" class="cv-log">CardVault Sync 就绪。</div>
       </div>
-      <div>
-        <label class="cv-label" for="cv_api_key">X-API-Key 鉴权密钥</label>
-        <input id="cv_api_key" type="password" class="text_pole" placeholder="cv_..." />
-      </div>
-      <div class="cv-row">
-        <label class="checkbox_label">
-          <input id="cv_auto_poll" type="checkbox" />
-          <span>开启自动轮询同步</span>
-        </label>
-        <label class="cv-label" style="margin:0;">间隔(秒)</label>
-        <input id="cv_poll_sec" type="number" min="5" max="300" class="text_pole" style="width:72px;" />
-      </div>
-      <div class="cv-row">
-        <button id="cv_btn_test" class="menu_button" type="button">测试连接</button>
-        <button id="cv_btn_report" class="menu_button" type="button">上报卡片与标签</button>
-        <button id="cv_btn_pull" class="menu_button" type="button">拉取同步队列</button>
-        <button id="cv_btn_push_all" class="menu_button" type="button">推送本地卡至仓库</button>
-      </div>
-      <div id="cv_sync_log" class="cv-log">CardVault Sync 就绪。</div>
     </div>
   `;
   container.appendChild(wrapper);
