@@ -107,7 +107,7 @@ export function DashboardPage() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
         <div
           onClick={() => navigate("/vault")}
-          className="cv-card-elevated cursor-pointer rounded-2xl border border-line bg-panel p-5 transition-all hover:-translate-y-0.5 hover:border-indigo-400/70"
+          className="cv-glass cursor-pointer rounded-2xl border border-line/80 p-5 transition-all hover:-translate-y-0.5 hover:border-indigo-400/70"
         >
           <div className="flex items-center justify-between text-ink-muted">
             <span className="text-xs font-medium">角色卡总数</span>
@@ -125,7 +125,7 @@ export function DashboardPage() {
 
         <div
           onClick={() => navigate("/sync")}
-          className="cv-card-elevated cursor-pointer rounded-2xl border border-line bg-panel p-5 transition-all hover:-translate-y-0.5 hover:border-amber-400/70"
+          className="cv-glass cursor-pointer rounded-2xl border border-line/80 p-5 transition-all hover:-translate-y-0.5 hover:border-amber-400/70"
         >
           <div className="flex items-center justify-between text-ink-muted">
             <span className="text-xs font-medium">已部署至酒馆</span>
@@ -137,7 +137,7 @@ export function DashboardPage() {
 
         <div
           onClick={() => navigate("/presets")}
-          className="cv-card-elevated cursor-pointer rounded-2xl border border-line bg-panel p-5 transition-all hover:-translate-y-0.5 hover:border-emerald-400/70"
+          className="cv-glass cursor-pointer rounded-2xl border border-line/80 p-5 transition-all hover:-translate-y-0.5 hover:border-emerald-400/70"
         >
           <div className="flex items-center justify-between text-ink-muted">
             <span className="text-xs font-medium">通用预设总数</span>
@@ -149,7 +149,7 @@ export function DashboardPage() {
 
         <div
           onClick={() => navigate("/trash")}
-          className="cv-card-elevated cursor-pointer rounded-2xl border border-line bg-panel p-5 transition-all hover:-translate-y-0.5 hover:border-rose-400/70"
+          className="cv-glass cursor-pointer rounded-2xl border border-line/80 p-5 transition-all hover:-translate-y-0.5 hover:border-rose-400/70"
         >
           <div className="flex items-center justify-between text-ink-muted">
             <span className="text-xs font-medium">回收站</span>
@@ -161,7 +161,7 @@ export function DashboardPage() {
 
         <div
           onClick={() => navigate("/settings")}
-          className="cv-card-elevated cursor-pointer rounded-2xl border border-line bg-panel p-5 transition-all hover:-translate-y-0.5 hover:border-cyan-400/70"
+          className="cv-glass cursor-pointer rounded-2xl border border-line/80 p-5 transition-all hover:-translate-y-0.5 hover:border-cyan-400/70"
         >
           <div className="flex items-center justify-between text-ink-muted">
             <span className="text-xs font-medium">存储占用</span>
@@ -180,7 +180,7 @@ export function DashboardPage() {
           <div
             key={target.type}
             onClick={() => navigate("/sync")}
-            className="cv-card-elevated flex cursor-pointer items-center justify-between rounded-2xl border border-line bg-panel p-5 transition-all hover:border-indigo-400/70"
+            className="cv-glass flex cursor-pointer items-center justify-between rounded-2xl border border-line/80 p-5 transition-all hover:border-indigo-400/70"
           >
             <div>
               <div className="flex items-center gap-2.5">
@@ -201,7 +201,7 @@ export function DashboardPage() {
 
       {/* 图表区 */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-5">
+        <div className="cv-glass rounded-2xl border border-line/80 p-5">
           <h2 className="mb-4 text-base font-semibold text-ink">评分分布统计</h2>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
@@ -216,7 +216,7 @@ export function DashboardPage() {
           </div>
         </div>
 
-        <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-5">
+        <div className="cv-glass rounded-2xl border border-line/80 p-5">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-base font-semibold text-ink">Top 10 高频标签</h2>
             <span className="text-xs text-ink-muted">点击下方标签快捷筛选</span>
@@ -262,7 +262,7 @@ export function DashboardPage() {
       </div>
 
       {/* 近期新增/修改记录 */}
-      <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-5">
+      <div className="cv-glass rounded-2xl border border-line/80 p-5">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold text-ink">近期新增 / 修改记录</h2>
           <Button variant="ghost" size="sm" onClick={() => navigate("/vault")}>

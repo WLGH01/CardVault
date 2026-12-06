@@ -138,7 +138,7 @@ export function TrashPage({ onTrashChange }: TrashPageProps) {
         </div>
       </div>
 
-      <div className="cv-card-elevated flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel p-4">
+      <div className="cv-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line/80 p-4">
         <div className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
           <input
@@ -183,10 +183,10 @@ export function TrashPage({ onTrashChange }: TrashPageProps) {
               <div
                 key={card.id}
                 onClick={() => toggleSelect(card.id)}
-                className={`cv-card-elevated flex cursor-pointer gap-4 rounded-2xl border p-4 transition-all ${
+                className={`cv-glass flex cursor-pointer gap-4 rounded-2xl border p-4 transition-all ${
                   checked
-                    ? "border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500/40 dark:bg-indigo-950/20"
-                    : "border-line bg-panel hover:border-line-strong"
+                    ? "border-indigo-500 ring-1 ring-indigo-500/40 bg-indigo-500/10"
+                    : "border-line/80 hover:border-line-strong"
                 }`}
               >
                 <input

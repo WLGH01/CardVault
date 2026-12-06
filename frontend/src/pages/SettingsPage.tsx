@@ -277,7 +277,7 @@ export function SettingsPage() {
           </p>
         </div>
 
-        <div className="flex rounded-xl border border-line bg-panel p-1 text-sm">
+        <div className="cv-glass-pill flex rounded-xl border border-line/80 p-1 text-sm">
           <button
             onClick={() => setTab("ai")}
             className={`flex items-center gap-2 rounded-lg px-4 py-2 font-medium transition-colors ${
@@ -307,7 +307,7 @@ export function SettingsPage() {
       {tab === "ai" && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[280px_1fr]">
           {/* 配置列表 */}
-          <div className="cv-card-elevated space-y-3 rounded-2xl border border-line bg-panel p-4">
+          <div className="cv-glass space-y-3 rounded-2xl border border-line bg-panel p-4">
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-ink">AI 接入配置</span>
               <Button size="sm" variant="secondary" onClick={() => void handleCreateConfig()}>
@@ -347,7 +347,7 @@ export function SettingsPage() {
           {/* 详细配置 + 全局提示词 */}
           {activeConfig && (
             <div className="space-y-6">
-              <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
+              <div className="cv-glass space-y-4 rounded-2xl border border-line bg-panel p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-base font-semibold text-ink">通道参数设置</h2>
                   <div className="flex flex-wrap items-center gap-2">
@@ -480,7 +480,7 @@ export function SettingsPage() {
               </div>
 
               {/* 全局提示词管理区 */}
-              <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
+              <div className="cv-glass space-y-4 rounded-2xl border border-line bg-panel p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
@@ -575,7 +575,7 @@ export function SettingsPage() {
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             {/* 全量导出 */}
-            <div className="cv-card-elevated flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
+            <div className="cv-glass flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
               <div>
                 <div className="flex items-center gap-3">
                   <div className="rounded-xl bg-indigo-500/15 p-2.5 text-indigo-500 dark:text-indigo-400">
@@ -608,7 +608,7 @@ export function SettingsPage() {
             </div>
 
             {/* 上传校验与全量恢复 */}
-            <div className="cv-card-elevated flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
+            <div className="cv-glass flex flex-col justify-between rounded-2xl border border-line bg-panel p-6">
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
                   <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-600 dark:text-emerald-400">
@@ -694,7 +694,7 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-6">
+          <div className="cv-glass rounded-2xl border border-line bg-panel p-6">
             <div className="mb-4 flex items-center justify-between">
               <div>
                 <h2 className="text-base font-semibold text-ink">容器内留存备份记录 (`/app/data/backups`)</h2>

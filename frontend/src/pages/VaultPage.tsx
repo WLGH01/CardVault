@@ -575,7 +575,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
         <div className="flex flex-wrap items-center gap-2">
           {/* 图片展示模式切换 */}
-          <div className="hidden items-center rounded-xl border border-line bg-panel p-1 text-xs sm:flex">
+          <div className="cv-glass-pill hidden items-center rounded-xl border border-line/80 p-1 text-xs sm:flex">
             <button
               type="button"
               onClick={() => updateFitMode("contain")}
@@ -605,7 +605,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
           </div>
 
           {/* 尺寸切换 */}
-          <div className="hidden items-center rounded-xl border border-line bg-panel p-1 text-xs md:flex">
+          <div className="cv-glass-pill hidden items-center rounded-xl border border-line/80 p-1 text-xs md:flex">
             {(
               [
                 { value: "compact", label: "紧凑" },
@@ -647,7 +647,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
       </div>
 
       {/* 搜索与筛选面板 */}
-      <div className="cv-card-elevated space-y-3.5 rounded-2xl border border-line bg-panel p-4">
+      <div className="cv-glass space-y-3.5 rounded-2xl border border-line/80 p-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative min-w-[220px] flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
@@ -836,7 +836,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
       {/* 分页控制 */}
       {total > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel px-4 py-3">
+        <div className="cv-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line/80 px-4 py-3">
           <div className="flex items-center gap-2 text-xs text-ink-muted">
             <span>每页展示</span>
             {[24, 48, 96].map((size) => (
@@ -897,7 +897,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
             initial={{ opacity: 0, y: 24 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 24 }}
-            className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-indigo-400/40 bg-panel/95 px-4 py-2.5 shadow-2xl backdrop-blur-xl"
+            className="cv-glass-strong fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-indigo-400/45 px-4 py-2.5 shadow-2xl"
           >
             <span className="mr-1 text-xs font-semibold text-indigo-600 dark:text-indigo-300">
               已选 {selectedIds.size} 张

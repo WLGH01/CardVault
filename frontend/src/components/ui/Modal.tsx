@@ -49,7 +49,7 @@ export function Modal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ type: "spring", stiffness: 360, damping: 28 }}
-            className={`relative flex max-h-[90vh] w-full ${maxWidth} flex-col overflow-hidden rounded-2xl border border-line bg-panel text-ink shadow-2xl`}
+            className={`relative flex max-h-[90vh] w-full ${maxWidth} cv-glass-strong flex-col overflow-hidden rounded-2xl border border-line/80 text-ink shadow-2xl`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between border-b border-line px-6 py-4">

@@ -223,12 +223,16 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
 
   return (
     <div className="relative flex min-h-screen bg-canvas text-ink">
-      {/* Subtle ambient glow */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-gradient-to-b from-indigo-500/[0.06] via-transparent to-transparent dark:from-indigo-500/[0.08]" />
+      {/* Ambient gradient orbs so frosted glass panels have depth */}
+      <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
+        <div className="absolute -left-24 -top-24 h-96 w-96 rounded-full bg-indigo-400/20 blur-3xl dark:bg-indigo-600/20" />
+        <div className="absolute right-0 top-1/4 h-80 w-80 rounded-full bg-cyan-400/15 blur-3xl dark:bg-cyan-500/15" />
+        <div className="absolute bottom-0 left-1/3 h-80 w-80 rounded-full bg-purple-400/15 blur-3xl dark:bg-purple-600/15" />
+      </div>
 
       {/* Desktop Sidebar */}
       <aside
-        className={`sticky top-0 hidden h-screen shrink-0 border-r border-line bg-panel/90 backdrop-blur-xl transition-all duration-200 lg:block ${
+        className={`cv-glass-strong sticky top-0 z-20 hidden h-screen shrink-0 border-r border-line/80 transition-all duration-200 lg:block ${
           collapsed ? "w-[74px] px-2.5 py-5" : "w-64 px-4 py-5"
         }`}
       >
@@ -250,7 +254,7 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
               animate={{ x: 0 }}
               exit={{ x: -272 }}
               transition={{ type: "spring", stiffness: 360, damping: 32 }}
-              className="relative h-full w-68 border-r border-line bg-panel px-4 py-5 shadow-2xl"
+              className="cv-glass-strong relative h-full w-68 border-r border-line/80 px-4 py-5 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <button
@@ -267,9 +271,9 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
       </AnimatePresence>
 
       {/* Main Content */}
-      <div className="relative flex min-w-0 flex-1 flex-col">
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
         {/* Mobile top bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-line bg-panel/85 px-4 py-2.5 backdrop-blur-lg lg:hidden">
+        <header className="cv-glass-strong sticky top-0 z-30 flex items-center justify-between border-b border-line/80 px-4 py-2.5 lg:hidden">
           <button
             type="button"
             onClick={() => setMobileOpen(true)}

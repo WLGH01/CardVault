@@ -43,10 +43,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, x: 24, scale: 0.96 }}
               transition={{ duration: 0.18 }}
-              className={`flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm shadow-xl backdrop-blur-md ${
+              className={`cv-glass-strong flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm shadow-xl ${
                 item.type === "success"
-                  ? "border-emerald-200 bg-emerald-50/95 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/90 dark:text-emerald-100"
-                  : "border-rose-200 bg-rose-50/95 text-rose-900 dark:border-rose-500/40 dark:bg-rose-950/90 dark:text-rose-100"
+                  ? "border-emerald-300/80 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-100"
+                  : "border-rose-300/80 text-rose-900 dark:border-rose-500/40 dark:text-rose-100"
               }`}
             >
               {item.type === "success" ? (

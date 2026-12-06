@@ -14,49 +14,28 @@ import {
 } from "lucide-react";
 import { api, formatBytes, formatDateTime } from "@/api/client";
 import type { PresetDetail, PresetSummary } from "@/types";
-import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { useToast } from "@/components/ui/Toast";
 import { useDebounce } from "@/hooks/useDebounce";
 
-const CATEGORY_TABS = [
-  { value: "all", label: "全部分类" },
-  { value: "chat", label: "对话参数 (Chat)" },
-  { value: "instruct", label: "Instruct 模板" },
-  { value: "context", label: "Context 模板" },
-  { value: "sysprompt", label: "系统提示词" },
-  { value: "other", label: "其他" },
-];
-
-const CATEGORY_LABELS: Record<string, string> = {
-  chat: "对话参数",
-  instruct: "Instruct",
-  context: "Context",
-  sysprompt: "系统提示词",
-  other: "其他",
-};
-
 export function PresetsPage() {
   const [presets, setPresets] = useState<PresetSummary[]>([]);
-  const [category, setCategory] = useState("all");
   const [q, setQ] = useState("");
   const debouncedQ = useDebounce(q, 250);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  // Import modal (universal presets)
+  // Import modal (universal presets, no category or platform split)
   const [importOpen, setImportOpen] = useState(false);
   const [importFiles, setImportFiles] = useState<File[]>([]);
-  const [importCategory, setImportCategory] = useState("auto");
   const [importTags, setImportTags] = useState("");
   const [importing, setImporting] = useState(false);
 
   // Detail / edit modal
   const [detail, setDetail] = useState<PresetDetail | null>(null);
   const [editName, setEditName] = useState("");
-  const [editCategory, setEditCategory] = useState("chat");
   const [editDesc, setEditDesc] = useState("");
   const [editTags, setEditTags] = useState("");
   const [editJson, setEditJson] = useState("");
@@ -72,7 +51,7 @@ export function PresetsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.listPresets({ category, q: debouncedQ });
+      const res = await api.listPresets({ q: debouncedQ });
       setPresets(res.items);
       setSelected(new Set());
     } catch (err) {
@@ -80,7 +59,7 @@ export function PresetsPage() {
     } finally {
       setLoading(false);
     }
-  }, [category, debouncedQ, notify]);
+  }, [debouncedQ, notify]);
 
   useEffect(() => {
     void load();
@@ -91,7 +70,6 @@ export function PresetsPage() {
       const full = await api.getPreset(id);
       setDetail(full);
       setEditName(full.name);
-      setEditCategory(full.category);
       setEditDesc(full.description);
       setEditTags(full.tags.join(", "));
       setEditJson(JSON.stringify(full.content, null, 2));
@@ -108,7 +86,7 @@ export function PresetsPage() {
       const res = await api.importPresets(
         importFiles,
         "both",
-        importCategory,
+        "auto",
         importTags,
       );
       if (res.imported_count > 0) {
@@ -159,7 +137,6 @@ export function PresetsPage() {
     try {
       const updated = await api.updatePreset(detail.id, {
         name: editName.trim() || detail.name,
-        category: editCategory,
         description: editDesc,
         tags: editTags
           .split(",")
@@ -228,7 +205,7 @@ export function PresetsPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-ink">通用预设仓储</h1>
           <p className="mt-1 text-sm text-ink-muted">
-            统一管理通用对话预设、Instruct 模板、Context 配置与系统提示词 JSON
+            统一管理通用对话预设与系统提示词 JSON 文件（共 {presets.length} 个）
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -248,55 +225,36 @@ export function PresetsPage() {
         </div>
       </div>
 
-      {/* 分类与实时检索栏 */}
-      <div className="cv-card-elevated flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel p-4">
-        <div className="flex flex-wrap gap-1 rounded-xl border border-line bg-inset p-1 text-xs">
-          {CATEGORY_TABS.map((tab) => (
+      {/* 玻璃检索栏 */}
+      <div className="cv-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line/80 p-4">
+        <div className="relative min-w-[240px] flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="实时搜索预设名称、描述或关键词..."
+            className="w-full rounded-xl border border-line bg-inset/85 py-2 pl-9 pr-8 text-sm text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
+          />
+          {q && (
             <button
-              key={tab.value}
               type="button"
-              onClick={() => setCategory(tab.value)}
-              className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
-                category === tab.value
-                  ? "bg-indigo-600 text-white shadow-xs"
-                  : "text-ink-muted hover:text-ink"
-              }`}
+              onClick={() => setQ("")}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
             >
-              {tab.label}
+              <X className="h-3.5 w-3.5" />
             </button>
-          ))}
-        </div>
-
-        <div className="flex min-w-[240px] flex-1 items-center gap-2">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-            <input
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder="实时搜索预设名称、描述或关键词..."
-              className="w-full rounded-xl border border-line bg-inset py-2 pl-9 pr-8 text-sm text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
-            />
-            {q && (
-              <button
-                type="button"
-                onClick={() => setQ("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-          {presets.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={toggleSelectAll}>
-              {selected.size === presets.length ? (
-                <CheckSquare className="h-4 w-4 text-indigo-500" />
-              ) : (
-                <Square className="h-4 w-4" />
-              )}
-              {selected.size === presets.length ? "取消全选" : "全选"}
-            </Button>
           )}
         </div>
+        {presets.length > 0 && (
+          <Button variant="ghost" size="sm" onClick={toggleSelectAll}>
+            {selected.size === presets.length ? (
+              <CheckSquare className="h-4 w-4 text-indigo-500" />
+            ) : (
+              <Square className="h-4 w-4" />
+            )}
+            {selected.size === presets.length ? "取消全选" : "全选"}
+          </Button>
+        )}
       </div>
 
       {/* 列表 */}
@@ -305,7 +263,7 @@ export function PresetsPage() {
           {Array.from({ length: 6 }).map((_, i) => (
             <div
               key={i}
-              className="h-44 rounded-2xl border border-line bg-panel p-5 animate-pulse"
+              className="cv-glass h-40 rounded-2xl border border-line/80 p-5 animate-pulse"
             >
               <div className="h-5 w-1/2 rounded bg-panel-subtle" />
               <div className="mt-3 h-3 w-3/4 rounded bg-panel-subtle" />
@@ -314,7 +272,7 @@ export function PresetsPage() {
           ))}
         </div>
       ) : presets.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-line-strong bg-panel/60 py-16 text-center text-sm text-ink-muted">
+        <div className="cv-glass rounded-2xl border border-dashed border-line-strong py-16 text-center text-sm text-ink-muted">
           暂无匹配的预设文件，点击右上角「导入预设」上传 `.json` 文件。
         </div>
       ) : (
@@ -325,32 +283,27 @@ export function PresetsPage() {
               <div
                 key={preset.id}
                 onClick={() => void handleOpenDetail(preset.id)}
-                className={`cv-card-elevated group flex cursor-pointer flex-col justify-between rounded-2xl border p-5 transition-all hover:-translate-y-0.5 ${
+                className={`cv-glass group flex cursor-pointer flex-col justify-between rounded-2xl border p-5 transition-all hover:-translate-y-0.5 ${
                   checked
-                    ? "border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500/40 dark:bg-indigo-950/20"
-                    : "border-line bg-panel hover:border-indigo-400/60"
+                    ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/40"
+                    : "border-line/80 hover:border-indigo-400/70"
                 }`}
               >
                 <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-start gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleSelect(preset.id)}
-                        className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-line-strong bg-inset accent-indigo-500"
-                      />
-                      <div className="min-w-0">
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleSelect(preset.id)}
+                      className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-line-strong bg-inset accent-indigo-500"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <Sliders className="h-4 w-4 shrink-0 text-indigo-500 dark:text-indigo-400" />
                         <h3 className="truncate font-semibold text-ink group-hover:text-indigo-600 dark:group-hover:text-indigo-300">
                           {preset.name}
                         </h3>
-                        <div className="mt-1.5 flex flex-wrap gap-1.5">
-                          <Badge tone="indigo">
-                            <Sliders className="h-3 w-3" />
-                            {CATEGORY_LABELS[preset.category] || preset.category}
-                          </Badge>
-                        </div>
                       </div>
                     </div>
                   </div>
@@ -364,7 +317,7 @@ export function PresetsPage() {
                       {preset.tags.map((t) => (
                         <span
                           key={t}
-                          className="rounded-md border border-line bg-inset px-2 py-0.5 text-[11px] text-ink-secondary"
+                          className="cv-glass-pill rounded-md border border-line/80 px-2 py-0.5 text-[11px] text-ink-secondary"
                         >
                           #{t}
                         </span>
@@ -374,7 +327,7 @@ export function PresetsPage() {
                 </div>
 
                 <div
-                  className="mt-4 flex items-center justify-between border-t border-line pt-3"
+                  className="mt-4 flex items-center justify-between border-t border-line/70 pt-3"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <span className="text-[11px] text-ink-muted">
@@ -391,7 +344,7 @@ export function PresetsPage() {
                     </Button>
                     <a
                       href={`/api/presets/${preset.id}/export`}
-                      className="inline-flex items-center justify-center rounded-xl border border-line-strong bg-panel px-2.5 py-1.5 text-xs text-ink-secondary hover:bg-panel-subtle hover:text-ink"
+                      className="cv-glass-pill inline-flex items-center justify-center rounded-xl border border-line-strong px-2.5 py-1.5 text-xs text-ink-secondary hover:text-ink"
                       title="导出 JSON"
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -417,7 +370,7 @@ export function PresetsPage() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         title="批量导入通用预设 (JSON)"
-        subtitle="支持一次性拖入多个对话参数、Instruct 或提示词预设文件"
+        subtitle="支持一次性拖入多个预设 JSON 文件"
       >
         <div className="space-y-4">
           <div
@@ -462,33 +415,16 @@ export function PresetsPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs text-ink-muted">预设分类</label>
-              <select
-                value={importCategory}
-                onChange={(e) => setImportCategory(e.target.value)}
-                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
-              >
-                <option value="auto">自动识别</option>
-                <option value="chat">对话参数 (Chat)</option>
-                <option value="instruct">Instruct 模板</option>
-                <option value="context">Context 模板</option>
-                <option value="sysprompt">系统提示词</option>
-                <option value="other">其他</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-ink-muted">
-                附加标签（逗号分隔，可选）
-              </label>
-              <input
-                value={importTags}
-                onChange={(e) => setImportTags(e.target.value)}
-                placeholder="例如: Claude, 破限, 通用"
-                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
-              />
-            </div>
+          <div>
+            <label className="mb-1 block text-xs text-ink-muted">
+              附加标签（逗号分隔，可选）
+            </label>
+            <input
+              value={importTags}
+              onChange={(e) => setImportTags(e.target.value)}
+              placeholder="例如: Claude, 破限, 通用"
+              className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
+            />
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
@@ -525,23 +461,6 @@ export function PresetsPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-ink-muted">分类</label>
-                <select
-                  value={editCategory}
-                  onChange={(e) => setEditCategory(e.target.value)}
-                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
-                >
-                  <option value="chat">对话参数 (Chat)</option>
-                  <option value="instruct">Instruct 模板</option>
-                  <option value="context">Context 模板</option>
-                  <option value="sysprompt">系统提示词</option>
-                  <option value="other">其他</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
                 <label className="mb-1 block text-xs text-ink-muted">标签（逗号分隔）</label>
                 <input
                   value={editTags}
@@ -549,14 +468,15 @@ export function PresetsPage() {
                   className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-ink-muted">备注描述</label>
-                <input
-                  value={editDesc}
-                  onChange={(e) => setEditDesc(e.target.value)}
-                  className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
-                />
-              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-ink-muted">备注描述</label>
+              <input
+                value={editDesc}
+                onChange={(e) => setEditDesc(e.target.value)}
+                className="w-full rounded-xl border border-line-strong bg-inset px-3 py-2 text-sm text-ink"
+              />
             </div>
 
             <div>

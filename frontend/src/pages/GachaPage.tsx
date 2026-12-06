@@ -131,7 +131,7 @@ export function GachaPage() {
       </div>
 
       {/* 卡池筛选区 */}
-      <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-4">
+      <div className="cv-glass space-y-4 rounded-2xl border border-line/80 p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex rounded-xl border border-line bg-inset p-1 text-xs">
             {[
@@ -233,7 +233,7 @@ export function GachaPage() {
 
       {/* 3D 翻牌舞台 */}
       {drawn.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-line-strong bg-panel/60 py-24 text-center">
+        <div className="cv-glass flex flex-col items-center justify-center rounded-3xl border border-dashed border-line-strong py-24 text-center">
           <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/20 to-purple-500/20 text-indigo-600 ring-1 ring-indigo-500/30 dark:text-indigo-300">
             <Sparkles className="h-8 w-8" />
           </div>
@@ -319,7 +319,7 @@ export function GachaPage() {
                         backfaceVisibility: "hidden",
                         transform: "rotateY(180deg)",
                       }}
-                      className="cv-card-elevated absolute inset-0 flex flex-col overflow-hidden rounded-3xl border border-line bg-panel shadow-2xl"
+                      className="cv-glass-strong absolute inset-0 flex flex-col overflow-hidden rounded-3xl border border-line/80 shadow-2xl"
                     >
                       <div className="relative h-72 shrink-0 overflow-hidden bg-slate-900">
                         {imgSrc ? (

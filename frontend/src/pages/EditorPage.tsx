@@ -429,7 +429,7 @@ export function EditorPage() {
   return (
     <div className="space-y-6">
       {/* 顶部操作栏 */}
-      <div className="cv-card-elevated sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel/95 px-5 py-3.5 backdrop-blur-md">
+      <div className="cv-glass sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-panel/95 px-5 py-3.5 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-3">
           <Button variant="ghost" size="sm" onClick={() => navigate("/vault")}>
             <ArrowLeft className="h-4 w-4" />
@@ -491,7 +491,7 @@ export function EditorPage() {
       </div>
 
       {/* 分页签 */}
-      <div className="cv-card-elevated flex flex-wrap gap-2 rounded-2xl border border-line bg-panel p-1.5 text-sm">
+      <div className="cv-glass flex flex-wrap gap-2 rounded-2xl border border-line bg-panel p-1.5 text-sm">
         {[
           { key: "overview" as const, label: "概览与基础设定", icon: UserSquare2 },
           {
@@ -533,7 +533,7 @@ export function EditorPage() {
       {tab === "overview" && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[260px_1fr]">
           {/* 头像侧栏 */}
-          <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-4">
+          <div className="cv-glass space-y-4 rounded-2xl border border-line bg-panel p-4">
             <div className="relative flex aspect-[2/3] items-center justify-center overflow-hidden rounded-xl border border-line bg-slate-900">
               {card.avatar_url ? (
                 <>
@@ -594,7 +594,7 @@ export function EditorPage() {
           </div>
 
           {/* 设定字段 */}
-          <div className="cv-card-elevated space-y-4 rounded-2xl border border-line bg-panel p-6">
+          <div className="cv-glass space-y-4 rounded-2xl border border-line bg-panel p-6">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <label className="mb-1 block text-xs text-ink-muted">角色名称 *</label>
@@ -790,7 +790,7 @@ export function EditorPage() {
       {/* Tab 2: 内嵌世界书 */}
       {tab === "lorebook" && (
         <div className="space-y-5">
-          <div className="cv-card-elevated grid grid-cols-1 gap-4 rounded-2xl border border-line bg-panel p-5 sm:grid-cols-4">
+          <div className="cv-glass grid grid-cols-1 gap-4 rounded-2xl border border-line bg-panel p-5 sm:grid-cols-4">
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs text-ink-muted">世界书名称</label>
               <input
@@ -884,7 +884,7 @@ export function EditorPage() {
                 return (
                   <div
                     key={`${entry.id ?? idx}-${idx}`}
-                    className="cv-card-elevated overflow-hidden rounded-2xl border border-line bg-panel"
+                    className="cv-glass overflow-hidden rounded-2xl border border-line bg-panel"
                   >
                     <div
                       onClick={() => setExpandedLoreIdx(isOpen ? null : idx)}
@@ -1121,7 +1121,7 @@ export function EditorPage() {
                 return (
                   <div
                     key={rule.id}
-                    className="cv-card-elevated space-y-3 rounded-2xl border border-line bg-panel p-4"
+                    className="cv-glass space-y-3 rounded-2xl border border-line bg-panel p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-3">
@@ -1250,7 +1250,7 @@ export function EditorPage() {
           )}
 
           {/* 实时测试区 */}
-          <div className="cv-card-elevated rounded-2xl border border-line bg-panel p-5">
+          <div className="cv-glass rounded-2xl border border-line bg-panel p-5">
             <h3 className="mb-3 text-sm font-semibold text-ink">正则实时预览测试台</h3>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
@@ -1303,7 +1303,7 @@ export function EditorPage() {
             {versions.map((v) => (
               <div
                 key={v.id}
-                className="cv-card-elevated flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-panel p-4"
+                className="cv-glass flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-panel p-4"
               >
                 <div className="flex min-w-0 items-center gap-3">
                   {v.avatar_url ? (
