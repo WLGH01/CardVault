@@ -260,3 +260,141 @@ def test_rphub_direct_http_sync_with_mock_transport(client):
     assert tc.get("/api/cards").json()["total"] == 2
     assert ("POST", "/api/sync/import") in calls
     assert ("POST", "/api/sync/delete") in calls
+
+
+def test_rphub_pull_downloads_and_backfills_avatars_with_dedup(client):
+    tc, settings = client
+    cfg_res = tc.put(
+        "/api/sync/targets/rphub",
+        json={"endpoint_url": "http://mock-rphub.local", "api_key": "rp-avatar-key"},
+    )
+    assert cfg_res.status_code == 200
+
+    remote_png = _make_card_png("Seraphina", ["RP"])
+    phase = {"serve_avatar": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("X-API-Key") == "rp-avatar-key"
+        if request.url.path == "/api/sync/list":
+            cards = [
+                {
+                    "remote_id": "rp_seraphina",
+                    "name": "Seraphina",
+                    "has_avatar": True,
+                    "avatar_url": "/api/sync/avatar/rp_seraphina",
+                    "tags": ["RP", "Mage"],
+                    "card_data": {
+                        "spec": "chara_card_v2",
+                        "data": {"name": "Seraphina", "description": "Created in RP-Hub", "tags": ["RP", "Mage"]},
+                    },
+                },
+                {
+                    "remote_id": "rp_aria",
+                    "name": "Aria",
+                    "has_avatar": True,
+                    "avatar_url": "/api/sync/avatar/rp_aria",
+                    "tags": ["Synced"],
+                    "card_data": {
+                        "spec": "chara_card_v2",
+                        "data": {"name": "Aria", "description": "With avatar on first pull", "tags": ["Synced"]},
+                    },
+                },
+            ]
+            return httpx.Response(200, json={"ok": True, "cards": cards})
+        if request.url.path == "/api/sync/avatar/rp_aria":
+            return httpx.Response(200, content=remote_png, headers={"Content-Type": "image/png"})
+        if request.url.path == "/api/sync/avatar/rp_seraphina":
+            if phase["serve_avatar"]:
+                return httpx.Response(200, content=remote_png, headers={"Content-Type": "image/png"})
+            return httpx.Response(404, json={"error": "not ready"})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    SessionFactory = get_session_factory()
+    with SessionFactory() as db:
+        # First pull: Aria gets avatar right away; Seraphina is imported without avatar yet
+        res1 = pull_from_target(db, settings, "rphub", http_client=mock_client)
+        assert res1.imported_count == 2
+        assert res1.matched_count == 0
+
+    cards1 = tc.get("/api/cards").json()["items"]
+    aria1 = next(c for c in cards1 if c["name"] == "Aria")
+    sera1 = next(c for c in cards1 if c["name"] == "Seraphina")
+    assert aria1["has_avatar"] is True
+    assert sera1["has_avatar"] is False
+    assert tc.get(aria1["avatar_url"]).status_code == 200
+
+    # Second pull once RP-Hub avatar becomes available: no duplicate cards created, Seraphina avatar backfilled
+    phase["serve_avatar"] = True
+    with SessionFactory() as db:
+        res2 = pull_from_target(db, settings, "rphub", http_client=mock_client)
+        assert res2.imported_count == 0
+        assert res2.matched_count == 2
+
+    mock_client.close()
+    assert tc.get("/api/cards").json()["total"] == 2
+    sera2 = tc.get(f"/api/cards/{sera1['id']}").json()
+    assert sera2["has_avatar"] is True
+    assert tc.get(sera2["avatar_url"]).status_code == 200
+
+
+def test_st_report_same_name_variants_and_push_dedup(client):
+    tc, _ = client
+    headers = {"X-API-Key": "phase3-secret-key"}
+
+    nora_png = _make_card_png("Nora", ["Original"])
+    imp = tc.post(
+        "/api/cards/import",
+        files=[("files", ("Nora.png", nora_png, "image/png"))],
+        data={"platform_support": "sillytavern"},
+    ).json()
+    nora_id = imp["results"][0]["card"]["id"]
+
+    # Multiple local ST PNG variants sharing the same internal character name & overlapping tags must NOT 500
+    rep = tc.post(
+        "/api/sync/external/report",
+        headers=headers,
+        json={
+            "target_type": "sillytavern",
+            "cards": [
+                {"remote_id": "Nora.png", "name": "Nora", "tags": ["Original", "TagA", "TagB"]},
+                {"remote_id": "Nora_v2.png", "name": "nora ", "tags": ["TagB", "TagC"]},
+            ],
+        },
+    )
+    assert rep.status_code == 200
+    rep_body = rep.json()
+    assert rep_body["matched_count"] == 2
+    assert rep_body["tags_synced_count"] == 3
+    assert rep_body["unmatched_remote_ids"] == []
+
+    # Repeat report remains idempotent even with duplicate mappings for Nora
+    rep_again = tc.post(
+        "/api/sync/external/report",
+        headers=headers,
+        json={
+            "target_type": "sillytavern",
+            "cards": [{"remote_id": "Nora.png", "name": "Nora", "tags": ["TagA", "TagD"]}],
+        },
+    )
+    assert rep_again.status_code == 200
+    assert rep_again.json()["tags_synced_count"] == 1
+
+    # Pushing a local card with a new remote_id whose parsed character name matches an existing card deduplicates
+    variant_png = _make_card_png("Nora", ["FromVariant"])
+    push_dup = tc.post(
+        "/api/sync/external/push-card",
+        headers=headers,
+        files={"file": ("Nora_alt.png", variant_png, "image/png")},
+        data={"target_type": "sillytavern", "remote_id": "Nora_alt.png", "tags": "ExtraDupTag"},
+    )
+    assert push_dup.status_code == 200
+    push_json = push_dup.json()
+    assert push_json["imported"] is False
+    assert push_json["matched"] is True
+    assert push_json["deduplicated"] is True
+    assert push_json["card_id"] == nora_id
+    assert tc.get("/api/cards").json()["total"] == 1
+
+    nora_tags = {t["name"] for t in tc.get(f"/api/cards/{nora_id}").json()["tags"]}
+    assert {"Original", "TagA", "TagB", "TagC", "TagD", "FromVariant", "ExtraDupTag"} <= nora_tags

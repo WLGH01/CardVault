@@ -141,9 +141,11 @@ def card_to_detail(card: Card) -> CardDetail:
 
 def _get_or_create_tag(db: Session, tag_name: str) -> Tag:
     cleaned = tag_name.strip()[:120]
-    existing = db.execute(
-        select(Tag).where(func.lower(Tag.name) == cleaned.lower())
-    ).scalar_one_or_none()
+    existing = (
+        db.execute(select(Tag).where(func.lower(Tag.name) == cleaned.lower()))
+        .scalars()
+        .first()
+    )
     if existing is not None:
         return existing
     tag = Tag(name=cleaned)

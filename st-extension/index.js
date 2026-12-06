@@ -95,7 +95,11 @@ function extractCharacterTags(charObj, ctx) {
   // SillyTavern tag_map stores { [avatar]: [tagId, ...] } and ctx.tags stores [{ id, name }]
   const tagMap = ctx?.tagMap || ctx?.extensionSettings?.tag_map || {};
   const allTagDefs = Array.isArray(ctx?.tags) ? ctx.tags : [];
-  const tagById = new Map(allTagDefs.map((t) => [String(t.id), t.name]));
+  const tagById = new Map(
+    allTagDefs
+      .filter((t) => t && t.id !== undefined)
+      .map((t) => [String(t.id), t.name]),
+  );
   const mappedIds = tagMap[charObj.avatar];
   if (Array.isArray(mappedIds)) {
     for (const tid of mappedIds) {
@@ -109,15 +113,21 @@ function extractCharacterTags(charObj, ctx) {
 async function reportLocalCharacters() {
   const ctx = getContext();
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const cards = characters
+    .filter((c) => c && c.avatar && String(c.avatar).trim())
+    .map((c) => {
+      const remoteId = String(c.avatar).trim().slice(0, 255);
+      const rawName = String(c.name || "").trim();
+      const fallbackName = remoteId.replace(/\.png$/i, "").trim() || "character";
+      return {
+        remote_id: remoteId,
+        name: (rawName || fallbackName).slice(0, 255),
+        tags: extractCharacterTags(c, ctx),
+      };
+    });
   const payload = {
     target_type: "sillytavern",
-    cards: characters
-      .filter((c) => c && c.avatar)
-      .map((c) => ({
-        remote_id: String(c.avatar),
-        name: String(c.name || c.avatar.replace(/\.png$/i, "")),
-        tags: extractCharacterTags(c, ctx),
-      })),
+    cards,
   };
 
   const resp = await vaultFetch("/api/sync/external/report", {
@@ -178,12 +188,20 @@ async function refreshSillyTavernCharacters() {
 async function pushUnmatchedLocalCards(unmatchedAvatars) {
   const ctx = getContext();
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
-  const targets =
-    Array.isArray(unmatchedAvatars) && unmatchedAvatars.length > 0
-      ? characters.filter((c) => c?.avatar && unmatchedAvatars.includes(String(c.avatar)))
-      : characters.filter((c) => c?.avatar);
+  let targets;
+  if (Array.isArray(unmatchedAvatars)) {
+    if (unmatchedAvatars.length === 0) {
+      appendLog("所有本地角色卡均已在仓库中，无需重复推送");
+      return;
+    }
+    const unmatchedSet = new Set(unmatchedAvatars.map((id) => String(id)));
+    targets = characters.filter((c) => c?.avatar && unmatchedSet.has(String(c.avatar)));
+  } else {
+    targets = characters.filter((c) => c?.avatar);
+  }
 
-  let pushed = 0;
+  let imported = 0;
+  let matched = 0;
   for (const c of targets) {
     const avatarFile = String(c.avatar);
     const pngResp = await fetch(`/characters/${encodeURIComponent(avatarFile)}`, {
@@ -199,13 +217,18 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
     form.append("remote_id", avatarFile);
     form.append("tags", tags.join(","));
 
-    await vaultFetch("/api/sync/external/push-card", {
+    const pushResp = await vaultFetch("/api/sync/external/push-card", {
       method: "POST",
       body: form,
     });
-    pushed += 1;
+    const pushData = await pushResp.json().catch(() => ({}));
+    if (pushData && pushData.imported === false) {
+      matched += 1;
+    } else {
+      imported += 1;
+    }
   }
-  appendLog(`已向 CardVault 上传 ${pushed} 张本地角色卡`);
+  appendLog(`推送完成：新入库 ${imported} 张，已去重匹配 ${matched} 张`);
 }
 
 async function ackCommand(commandId, status, remoteId = "", errorMessage = "") {

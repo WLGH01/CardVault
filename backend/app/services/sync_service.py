@@ -6,13 +6,14 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings, ensure_data_dirs, resolve_api_key
-from app.db.models import Card, CardTag, SyncCommand, SyncMapping, SyncTarget, Tag
+from app.db.models import Card, CardTag, CardVersion, SyncCommand, SyncMapping, SyncTarget, Tag
 from app.schemas import (
     ExternalReportRequest,
     ExternalReportResponse,
@@ -35,8 +36,10 @@ from app.services.card_service import (
     card_to_summary,
     export_card_bytes,
     import_card_file,
+    replace_card_avatar,
     soft_delete_cards,
 )
+from app.services.png_card import CardParseError, parse_card_file
 
 ONLINE_HEARTBEAT_WINDOW = timedelta(seconds=120)
 
@@ -208,12 +211,16 @@ def update_sync_target(
 
 
 def _upsert_mapping(db: Session, card_id: str, target_id: str, remote_id: str) -> SyncMapping:
-    existing = db.execute(
-        select(SyncMapping).where(
-            SyncMapping.card_id == card_id,
-            SyncMapping.target_id == target_id,
+    existing = (
+        db.execute(
+            select(SyncMapping).where(
+                SyncMapping.card_id == card_id,
+                SyncMapping.target_id == target_id,
+            )
         )
-    ).scalar_one_or_none()
+        .scalars()
+        .first()
+    )
     now = _utcnow()
     if existing is not None:
         existing.remote_id = remote_id
@@ -227,7 +234,149 @@ def _upsert_mapping(db: Session, card_id: str, target_id: str, remote_id: str) -
         synced_at=now,
     )
     db.add(mapping)
+    db.flush()
     return mapping
+
+
+def _find_existing_card_by_name(db: Session, name: str) -> Card | None:
+    normalized = name.strip().lower()
+    if not normalized:
+        return None
+    return (
+        db.execute(
+            select(Card)
+            .where(Card.is_deleted.is_(False), func.lower(func.trim(Card.name)) == normalized)
+            .order_by(Card.avatar_path.is_(None), Card.created_at.asc())
+        )
+        .scalars()
+        .first()
+    )
+
+
+def _upgrade_platform_support(card: Card, target_type: SyncTargetType) -> None:
+    if card.platform_support != "both" and card.platform_support != target_type:
+        card.platform_support = "both"
+
+
+def _sync_tags_for_card(
+    db: Session,
+    card_id: str,
+    raw_tags: list[Any],
+    *,
+    source: str = "st_import",
+    tag_cache: dict[str, set[int]] | None = None,
+) -> int:
+    if tag_cache is not None and card_id in tag_cache:
+        existing_tag_ids = tag_cache[card_id]
+    else:
+        existing_tag_ids = {
+            ct.tag_id
+            for ct in db.execute(select(CardTag).where(CardTag.card_id == card_id)).scalars().all()
+        }
+        if tag_cache is not None:
+            tag_cache[card_id] = existing_tag_ids
+
+    added = 0
+    for raw_tag in raw_tags:
+        if not isinstance(raw_tag, str):
+            continue
+        cleaned = raw_tag.strip()
+        if not cleaned:
+            continue
+        tag = _get_or_create_tag(db, cleaned)
+        if tag.id not in existing_tag_ids:
+            db.add(CardTag(card_id=card_id, tag_id=tag.id, source=source))
+            existing_tag_ids.add(tag.id)
+            added += 1
+    if added:
+        db.flush()
+    return added
+
+
+def _card_has_avatar_file(settings: Settings, card: Card) -> bool:
+    if not card.avatar_path:
+        return False
+    return (settings.data_dir / card.avatar_path).is_file()
+
+
+def _attach_avatar_if_missing(
+    db: Session,
+    settings: Settings,
+    card_id: str,
+    avatar_bytes: bytes | None,
+) -> bool:
+    if not avatar_bytes:
+        return False
+    card = db.get(Card, card_id)
+    if card is None or _card_has_avatar_file(settings, card):
+        return False
+    try:
+        detail = replace_card_avatar(db, settings, card_id, avatar_bytes)
+    except CardParseError:
+        return False
+    if detail is None:
+        return False
+    refreshed = db.get(Card, card_id)
+    if refreshed is not None and refreshed.avatar_path:
+        versions_missing = (
+            db.execute(
+                select(CardVersion).where(
+                    CardVersion.card_id == card_id,
+                    CardVersion.avatar_path.is_(None),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ver in versions_missing:
+            ver.avatar_path = refreshed.avatar_path
+        if versions_missing:
+            db.commit()
+    return True
+
+
+def _fetch_rphub_avatar_bytes(
+    client_ctx: httpx.Client,
+    target: SyncTarget,
+    item: dict[str, Any],
+    remote_id: str,
+) -> bytes | None:
+    raw_b64 = item.get("avatar_base64")
+    if isinstance(raw_b64, str) and raw_b64.strip():
+        encoded = raw_b64.strip()
+        if "," in encoded and encoded.lower().startswith("data:"):
+            encoded = encoded.split(",", 1)[1]
+        try:
+            decoded = base64.b64decode(encoded)
+            if decoded:
+                return decoded
+        except Exception:
+            pass
+
+    avatar_url = item.get("avatar_url")
+    req_url = ""
+    if isinstance(avatar_url, str) and avatar_url.strip():
+        candidate = avatar_url.strip()
+        if candidate.startswith(("http://", "https://")):
+            req_url = candidate
+        else:
+            req_url = f"{target.endpoint_url.rstrip('/')}/{candidate.lstrip('/')}"
+    elif item.get("has_avatar") and remote_id:
+        req_url = f"{target.endpoint_url.rstrip('/')}/api/sync/avatar/{quote(remote_id, safe='')}"
+
+    if not req_url:
+        return None
+
+    try:
+        headers = {}
+        if target.api_key:
+            headers["X-API-Key"] = target.api_key
+        resp = client_ctx.get(req_url, headers=headers)
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+    except Exception:
+        return None
+    return None
 
 
 def _rphub_headers(target: SyncTarget) -> dict[str, str]:
@@ -581,6 +730,9 @@ def pull_from_target(
 
     client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
     should_close = http_client is None
+    matched_count = 0
+    imported_count = 0
+    tag_cache: dict[str, set[int]] = {}
     try:
         resp = client_ctx.get(
             f"{target.endpoint_url}/api/sync/list",
@@ -595,68 +747,84 @@ def pull_from_target(
                 message=f"拉取失败: HTTP {resp.status_code}",
             )
         payload = resp.json() if resp.content else {}
+
+        remote_cards = payload.get("cards") if isinstance(payload, dict) else []
+        if not isinstance(remote_cards, list):
+            remote_cards = []
+
+        for item in remote_cards:
+            if not isinstance(item, dict):
+                continue
+            remote_id = str(item.get("remote_id") or item.get("uuid") or item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not remote_id and not name:
+                continue
+
+            item_tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+
+            card: Card | None = None
+            if remote_id:
+                existing_map = (
+                    db.execute(
+                        select(SyncMapping).where(
+                            SyncMapping.target_id == target.id,
+                            SyncMapping.remote_id == remote_id,
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing_map is not None:
+                    card = db.get(Card, existing_map.card_id)
+
+            if card is None and item.get("card_id"):
+                card = db.get(Card, str(item["card_id"]))
+
+            if card is None and name:
+                card = _find_existing_card_by_name(db, name)
+
+            if card is not None and not card.is_deleted:
+                _upsert_mapping(db, card.id, target.id, remote_id or card.id)
+                _upgrade_platform_support(card, "rphub")
+                _sync_tags_for_card(db, card.id, item_tags, source="st_import", tag_cache=tag_cache)
+                if not _card_has_avatar_file(settings, card):
+                    avatar_bytes = None
+                    if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                        try:
+                            avatar_bytes = base64.b64decode(item["png_base64"])
+                        except Exception:
+                            avatar_bytes = None
+                    if avatar_bytes is None:
+                        avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
+                    _attach_avatar_if_missing(db, settings, card.id, avatar_bytes)
+                matched_count += 1
+            else:
+                raw_bytes: bytes | None = None
+                filename = f"{name or remote_id or 'rphub_card'}.json"
+                if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                    raw_bytes = base64.b64decode(item["png_base64"])
+                    filename = f"{name or remote_id}.png"
+                elif isinstance(item.get("card_data"), dict):
+                    raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
+
+                if raw_bytes is not None:
+                    imp = import_card_file(
+                        db,
+                        settings,
+                        filename,
+                        raw_bytes,
+                        platform_support="rphub",
+                        extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
+                    )
+                    if imp.success and imp.card is not None:
+                        _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+                        if not imp.card.has_avatar:
+                            avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
+                            _attach_avatar_if_missing(db, settings, imp.card.id, avatar_bytes)
+                        imported_count += 1
     finally:
         if should_close:
             client_ctx.close()
-
-    remote_cards = payload.get("cards") if isinstance(payload, dict) else []
-    if not isinstance(remote_cards, list):
-        remote_cards = []
-
-    matched_count = 0
-    imported_count = 0
-    for item in remote_cards:
-        if not isinstance(item, dict):
-            continue
-        remote_id = str(item.get("remote_id") or item.get("uuid") or item.get("id") or "").strip()
-        name = str(item.get("name") or "").strip()
-        if not remote_id and not name:
-            continue
-
-        card: Card | None = None
-        if remote_id:
-            existing_map = db.execute(
-                select(SyncMapping).where(
-                    SyncMapping.target_id == target.id,
-                    SyncMapping.remote_id == remote_id,
-                )
-            ).scalar_one_or_none()
-            if existing_map is not None:
-                card = db.get(Card, existing_map.card_id)
-
-        if card is None and item.get("card_id"):
-            card = db.get(Card, str(item["card_id"]))
-
-        if card is None and name:
-            card = db.execute(
-                select(Card).where(Card.is_deleted.is_(False), func.lower(Card.name) == name.lower())
-            ).scalars().first()
-
-        if card is not None and not card.is_deleted:
-            _upsert_mapping(db, card.id, target.id, remote_id or card.id)
-            matched_count += 1
-        else:
-            raw_bytes: bytes | None = None
-            filename = f"{name or remote_id or 'rphub_card'}.json"
-            if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
-                raw_bytes = base64.b64decode(item["png_base64"])
-                filename = f"{name or remote_id}.png"
-            elif isinstance(item.get("card_data"), dict):
-                raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
-
-            if raw_bytes is not None:
-                tags = item.get("tags") if isinstance(item.get("tags"), list) else []
-                imp = import_card_file(
-                    db,
-                    settings,
-                    filename,
-                    raw_bytes,
-                    platform_support="rphub",
-                    extra_tags=[str(t) for t in tags if isinstance(t, str)],
-                )
-                if imp.success and imp.card is not None:
-                    _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
-                    imported_count += 1
 
     target.status = "online"
     target.last_sync_at = now
@@ -696,27 +864,27 @@ def external_report_cards(
     matched_count = 0
     tags_synced_count = 0
     unmatched: list[str] = []
+    tag_cache: dict[str, set[int]] = {}
 
     for rc in payload.cards:
         card: Card | None = None
         if rc.card_id:
             card = db.get(Card, rc.card_id)
         if card is None:
-            existing_map = db.execute(
-                select(SyncMapping).where(
-                    SyncMapping.target_id == target.id,
-                    SyncMapping.remote_id == rc.remote_id,
+            existing_map = (
+                db.execute(
+                    select(SyncMapping).where(
+                        SyncMapping.target_id == target.id,
+                        SyncMapping.remote_id == rc.remote_id,
+                    )
                 )
-            ).scalar_one_or_none()
+                .scalars()
+                .first()
+            )
             if existing_map is not None:
                 card = db.get(Card, existing_map.card_id)
         if card is None:
-            card = db.execute(
-                select(Card).where(
-                    Card.is_deleted.is_(False),
-                    func.lower(Card.name) == rc.name.strip().lower(),
-                )
-            ).scalars().first()
+            card = _find_existing_card_by_name(db, rc.name)
 
         if card is None or card.is_deleted:
             unmatched.append(rc.remote_id)
@@ -724,20 +892,9 @@ def external_report_cards(
 
         _upsert_mapping(db, card.id, target.id, rc.remote_id)
         matched_count += 1
-
-        existing_tag_ids = {
-            ct.tag_id
-            for ct in db.execute(select(CardTag).where(CardTag.card_id == card.id)).scalars().all()
-        }
-        for raw_tag in rc.tags:
-            cleaned = raw_tag.strip()
-            if not cleaned:
-                continue
-            tag = _get_or_create_tag(db, cleaned)
-            if tag.id not in existing_tag_ids:
-                db.add(CardTag(card_id=card.id, tag_id=tag.id, source="st_import"))
-                existing_tag_ids.add(tag.id)
-                tags_synced_count += 1
+        tags_synced_count += _sync_tags_for_card(
+            db, card.id, list(rc.tags), source="st_import", tag_cache=tag_cache
+        )
 
     db.commit()
     return ExternalReportResponse(
@@ -852,18 +1009,56 @@ def external_push_card(
 
     # Check if already mapped by remote_id
     if remote_id:
-        existing_map = db.execute(
-            select(SyncMapping).where(
-                SyncMapping.target_id == target.id,
-                SyncMapping.remote_id == remote_id,
+        existing_map = (
+            db.execute(
+                select(SyncMapping).where(
+                    SyncMapping.target_id == target.id,
+                    SyncMapping.remote_id == remote_id,
+                )
             )
-        ).scalar_one_or_none()
+            .scalars()
+            .first()
+        )
         if existing_map is not None:
             card = db.get(Card, existing_map.card_id)
             if card is not None and not card.is_deleted:
                 existing_map.synced_at = now
+                _upgrade_platform_support(card, target_type)
+                _sync_tags_for_card(db, card.id, extra_tags, source="st_import")
+                if not _card_has_avatar_file(settings, card):
+                    _attach_avatar_if_missing(db, settings, card.id, raw_bytes)
                 db.commit()
-                return {"imported": False, "matched": True, "card_id": card.id, "name": card.name}
+                return {
+                    "imported": False,
+                    "matched": True,
+                    "deduplicated": True,
+                    "card_id": card.id,
+                    "name": card.name,
+                }
+
+    # Deduplicate against existing non-deleted cards by parsed character name
+    try:
+        parsed = parse_card_file(filename, raw_bytes)
+    except CardParseError as exc:
+        raise ValueError(str(exc)) from exc
+
+    dup_card = _find_existing_card_by_name(db, parsed.name)
+    if dup_card is not None:
+        _upsert_mapping(db, dup_card.id, target.id, remote_id or dup_card.id)
+        _upgrade_platform_support(dup_card, target_type)
+        _sync_tags_for_card(
+            db, dup_card.id, [*parsed.tags, *extra_tags], source="st_import"
+        )
+        if parsed.is_png and not _card_has_avatar_file(settings, dup_card):
+            _attach_avatar_if_missing(db, settings, dup_card.id, raw_bytes)
+        db.commit()
+        return {
+            "imported": False,
+            "matched": True,
+            "deduplicated": True,
+            "card_id": dup_card.id,
+            "name": dup_card.name,
+        }
 
     imp = import_card_file(
         db,
@@ -878,4 +1073,10 @@ def external_push_card(
 
     _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
     db.commit()
-    return {"imported": True, "matched": False, "card_id": imp.card.id, "name": imp.card.name}
+    return {
+        "imported": True,
+        "matched": False,
+        "deduplicated": False,
+        "card_id": imp.card.id,
+        "name": imp.card.name,
+    }
