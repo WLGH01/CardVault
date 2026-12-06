@@ -13,7 +13,7 @@ FROM python:3.12-slim
 LABEL org.opencontainers.image.title="CardVault" \
       org.opencontainers.image.description="Self-hosted Character Card Central Vault & Dual-End Sync Manager" \
       org.opencontainers.image.source="https://github.com/WLGH01/CardVault" \
-      net.unraid.docker.icon="https://github.com/WLGH01.png" \
+      net.unraid.docker.icon="https://raw.githubusercontent.com/WLGH01/CardVault/main/frontend/public/icon.png" \
       net.unraid.docker.webui="http://[IP]:[PORT:8000]/"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

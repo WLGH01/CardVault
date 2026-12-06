@@ -2,7 +2,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 import {
   ArrowLeftRight,
-  Database,
   LayoutDashboard,
   Library,
   Settings,
@@ -42,9 +41,11 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
     <div className="flex min-h-screen bg-surface-950 text-slate-100">
       <aside className="sticky top-0 flex h-screen w-64 shrink-0 flex-col border-r border-slate-800/80 bg-surface-900/90 px-4 py-5">
         <div className="mb-6 flex items-center gap-3 px-2">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 shadow-lg shadow-indigo-950/60">
-            <Database className="h-5 w-5 text-white" />
-          </div>
+          <img
+            src="/icon.png"
+            alt="CardVault"
+            className="h-10 w-10 rounded-xl shadow-lg shadow-indigo-950/60"
+          />
           <div>
             <div className="text-base font-bold tracking-tight text-white">CardVault</div>
             <div className="text-xs text-slate-400">角色卡中央仓库</div>

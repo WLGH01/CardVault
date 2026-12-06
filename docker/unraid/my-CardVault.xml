@@ -33,7 +33,7 @@
   <Category>Tools:Other</Category>
   <WebUI>http://[IP]:[PORT:18090]/</WebUI>
   <TemplateURL/>
-  <Icon>https://github.com/WLGH01.png</Icon>
+  <Icon>https://raw.githubusercontent.com/WLGH01/CardVault/main/frontend/public/icon.png</Icon>
   <ExtraParams>--restart=unless-stopped</ExtraParams>
   <PostArgs/>
   <CPUset/>
