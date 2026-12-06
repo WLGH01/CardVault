@@ -30,6 +30,7 @@ from app.schemas import (
     SyncTargetUpdate,
     SyncTestResponse,
 )
+from app.services.card_hash import compute_body_hash, compute_content_hash, compute_file_md5
 from app.services.card_service import (
     _fetch_version_counts,
     _get_or_create_tag,
@@ -250,6 +251,90 @@ def _find_existing_card_by_name(db: Session, name: str) -> Card | None:
         )
         .scalars()
         .first()
+    )
+
+
+def _ensure_card_hashes_backfilled(db: Session, settings: Settings) -> list[Card]:
+    cards = (
+        db.execute(
+            select(Card)
+            .where(Card.is_deleted.is_(False))
+            .order_by(Card.avatar_path.is_(None), Card.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    dirty = False
+    for card in cards:
+        if not card.content_hash:
+            card.content_hash = compute_content_hash(card.card_data or {"name": card.name})
+            dirty = True
+        if not card.file_md5 and card.avatar_path:
+            avatar_file = settings.data_dir / card.avatar_path
+            if avatar_file.is_file():
+                try:
+                    card.file_md5 = compute_file_md5(avatar_file.read_bytes())
+                    dirty = True
+                except OSError:
+                    pass
+    if dirty:
+        db.flush()
+    return list(cards)
+
+
+class _SyncHashIndex:
+    def __init__(self, cards: list[Card]) -> None:
+        self.by_file_md5: dict[str, Card] = {}
+        self.by_content_hash: dict[str, Card] = {}
+        self.by_body_hash: dict[str, Card] = {}
+        for card in cards:
+            self.register(card)
+
+    def register(self, card: Card) -> None:
+        if card.is_deleted:
+            return
+        if card.file_md5 and card.file_md5 not in self.by_file_md5:
+            self.by_file_md5[card.file_md5] = card
+        if card.content_hash and card.content_hash not in self.by_content_hash:
+            self.by_content_hash[card.content_hash] = card
+        bhash = compute_body_hash(card.card_data)
+        if bhash and bhash not in self.by_body_hash:
+            self.by_body_hash[bhash] = card
+
+    def find_match(
+        self,
+        *,
+        file_md5: str | None = None,
+        content_hash: str | None = None,
+        body_hash: str | None = None,
+    ) -> Card | None:
+        if file_md5 and file_md5 in self.by_file_md5:
+            return self.by_file_md5[file_md5]
+        if content_hash and content_hash in self.by_content_hash:
+            return self.by_content_hash[content_hash]
+        if body_hash and body_hash in self.by_body_hash:
+            return self.by_body_hash[body_hash]
+        return None
+
+
+def _build_sync_hash_index(db: Session, settings: Settings) -> _SyncHashIndex:
+    cards = _ensure_card_hashes_backfilled(db, settings)
+    return _SyncHashIndex(cards)
+
+
+def _find_existing_card_by_hashes(
+    db: Session,
+    settings: Settings,
+    *,
+    file_md5: str | None = None,
+    content_hash: str | None = None,
+    body_hash: str | None = None,
+) -> Card | None:
+    index = _build_sync_hash_index(db, settings)
+    return index.find_match(
+        file_md5=file_md5,
+        content_hash=content_hash,
+        body_hash=body_hash,
     )
 
 
@@ -710,6 +795,25 @@ def pull_from_target(
     now = _utcnow()
 
     if target_type == "sillytavern" or not target.endpoint_url.strip():
+        existing_pull = (
+            db.execute(
+                select(SyncCommand).where(
+                    SyncCommand.target_id == target.id,
+                    SyncCommand.action == "pull_all",
+                    SyncCommand.status == "pending",
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if existing_pull is not None:
+            return SyncPullResponse(
+                target_type=target_type,
+                mode="queued",
+                queued_command_id=existing_pull.id,
+                message="队列中已有待执行的拉取指令，等待 SillyTavern 插件轮询上报（支持 MD5/哈希自动去重）",
+            )
+
         cmd = SyncCommand(
             id=str(uuid.uuid4()),
             target_id=target.id,
@@ -725,9 +829,10 @@ def pull_from_target(
             target_type=target_type,
             mode="queued",
             queued_command_id=cmd.id,
-            message="已加入同步队列，等待客户端插件拉取并上报本地角色卡",
+            message="已加入同步队列，等待 SillyTavern 插件拉取并上报本地角色卡（支持 MD5/哈希去重）",
         )
 
+    hash_index = _build_sync_hash_index(db, settings)
     client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
     should_close = http_client is None
     matched_count = 0
@@ -762,6 +867,36 @@ def pull_from_target(
 
             item_tags = item.get("tags") if isinstance(item.get("tags"), list) else []
 
+            raw_bytes: bytes | None = None
+            filename = f"{name or remote_id or 'rphub_card'}.json"
+            if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                try:
+                    raw_bytes = base64.b64decode(item["png_base64"])
+                    filename = f"{name or remote_id}.png"
+                except Exception:
+                    raw_bytes = None
+            if raw_bytes is None and isinstance(item.get("card_data"), dict):
+                raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
+
+            item_card_data: dict[str, Any] | None = (
+                item["card_data"] if isinstance(item.get("card_data"), dict) else None
+            )
+            effective_name = name
+            if item_card_data is None and raw_bytes is not None:
+                try:
+                    parsed_item = parse_card_file(filename, raw_bytes)
+                    item_card_data = parsed_item.card_data
+                    if not effective_name:
+                        effective_name = parsed_item.name
+                except CardParseError:
+                    item_card_data = None
+
+            item_file_md5 = compute_file_md5(raw_bytes) if raw_bytes is not None else None
+            item_content_hash = (
+                compute_content_hash(item_card_data) if item_card_data is not None else None
+            )
+            item_body_hash = compute_body_hash(item_card_data) if item_card_data is not None else None
+
             card: Card | None = None
             if remote_id:
                 existing_map = (
@@ -775,13 +910,24 @@ def pull_from_target(
                     .first()
                 )
                 if existing_map is not None:
-                    card = db.get(Card, existing_map.card_id)
+                    candidate = db.get(Card, existing_map.card_id)
+                    if candidate is not None and not candidate.is_deleted:
+                        card = candidate
 
             if card is None and item.get("card_id"):
-                card = db.get(Card, str(item["card_id"]))
+                candidate = db.get(Card, str(item["card_id"]))
+                if candidate is not None and not candidate.is_deleted:
+                    card = candidate
 
-            if card is None and name:
-                card = _find_existing_card_by_name(db, name)
+            if card is None:
+                card = hash_index.find_match(
+                    file_md5=item_file_md5,
+                    content_hash=item_content_hash,
+                    body_hash=item_body_hash,
+                )
+
+            if card is None and effective_name:
+                card = _find_existing_card_by_name(db, effective_name)
 
             if card is not None and not card.is_deleted:
                 _upsert_mapping(db, card.id, target.id, remote_id or card.id)
@@ -798,30 +944,24 @@ def pull_from_target(
                         avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
                     _attach_avatar_if_missing(db, settings, card.id, avatar_bytes)
                 matched_count += 1
-            else:
-                raw_bytes: bytes | None = None
-                filename = f"{name or remote_id or 'rphub_card'}.json"
-                if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
-                    raw_bytes = base64.b64decode(item["png_base64"])
-                    filename = f"{name or remote_id}.png"
-                elif isinstance(item.get("card_data"), dict):
-                    raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
-
-                if raw_bytes is not None:
-                    imp = import_card_file(
-                        db,
-                        settings,
-                        filename,
-                        raw_bytes,
-                        platform_support="rphub",
-                        extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
-                    )
-                    if imp.success and imp.card is not None:
-                        _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
-                        if not imp.card.has_avatar:
-                            avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
-                            _attach_avatar_if_missing(db, settings, imp.card.id, avatar_bytes)
-                        imported_count += 1
+            elif raw_bytes is not None:
+                imp = import_card_file(
+                    db,
+                    settings,
+                    filename,
+                    raw_bytes,
+                    platform_support="rphub",
+                    extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
+                )
+                if imp.success and imp.card is not None:
+                    _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+                    if not imp.card.has_avatar:
+                        avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
+                        _attach_avatar_if_missing(db, settings, imp.card.id, avatar_bytes)
+                    imported_db_card = db.get(Card, imp.card.id)
+                    if imported_db_card is not None:
+                        hash_index.register(imported_db_card)
+                    imported_count += 1
     finally:
         if should_close:
             client_ctx.close()
@@ -834,7 +974,7 @@ def pull_from_target(
         mode="direct",
         matched_count=matched_count,
         imported_count=imported_count,
-        message=f"已完成 RP-Hub 同步：匹配 {matched_count} 张，新导入 {imported_count} 张",
+        message=f"已完成 RP-Hub 同步：库内已存在去重 {matched_count} 张，新导入 {imported_count} 张",
     )
 
 
@@ -1036,13 +1176,21 @@ def external_push_card(
                     "name": card.name,
                 }
 
-    # Deduplicate against existing non-deleted cards by parsed character name
+    # Deduplicate against existing non-deleted cards by file MD5, content hash, body hash, or name
     try:
         parsed = parse_card_file(filename, raw_bytes)
     except CardParseError as exc:
         raise ValueError(str(exc)) from exc
 
-    dup_card = _find_existing_card_by_name(db, parsed.name)
+    dup_card = _find_existing_card_by_hashes(
+        db,
+        settings,
+        file_md5=compute_file_md5(raw_bytes),
+        content_hash=compute_content_hash(parsed.card_data),
+        body_hash=compute_body_hash(parsed.card_data),
+    )
+    if dup_card is None:
+        dup_card = _find_existing_card_by_name(db, parsed.name)
     if dup_card is not None:
         _upsert_mapping(db, dup_card.id, target.id, remote_id or dup_card.id)
         _upgrade_platform_support(dup_card, target_type)

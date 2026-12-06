@@ -13,9 +13,11 @@ import {
 } from "@dnd-kit/core";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRightLeft,
   Check,
+  CheckCircle2,
   CheckSquare,
   Copy,
   DownloadCloud,
@@ -23,6 +25,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Maximize2,
   Minimize2,
   PlugZap,
@@ -414,6 +417,12 @@ export function SyncCenterPage() {
   const [editTargetApiKey, setEditTargetApiKey] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
   const [testingTarget, setTestingTarget] = useState<SyncTargetType | null>(null);
+  const [pullingTarget, setPullingTarget] = useState<SyncTargetType | null>(null);
+  const [actionResult, setActionResult] = useState<{
+    status: "pending" | "success" | "error";
+    target: SyncTargetType;
+    text: string;
+  } | null>(null);
 
   const { notify } = useToast();
   const navigate = useNavigate();
@@ -448,8 +457,11 @@ export function SyncCenterPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [isFullscreen, removeModal, configModalTarget]);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false;
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [ov, vc] = await Promise.all([
         api.getSyncOverview(),
@@ -465,13 +477,17 @@ export function SyncCenterPage() {
       setVaultCards(vc.items);
       setVaultTotal(vc.total);
       setVaultPage(1);
-      setSelectedVault(new Set());
-      setSelectedST(new Set());
-      setSelectedRP(new Set());
+      if (!silent) {
+        setSelectedVault(new Set());
+        setSelectedST(new Set());
+        setSelectedRP(new Set());
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "加载同步中心失败", "error");
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [debouncedQ, platform, onlyUndeployed, notify]);
 
@@ -522,7 +538,8 @@ export function SyncCenterPage() {
       } else {
         notify(res.results[0]?.error || "推送失败", "error");
       }
-      await loadAll();
+      await loadAll({ silent: true });
+      setSelectedVault(new Set());
     } catch (err) {
       notify(err instanceof Error ? err.message : "推送失败", "error");
     }
@@ -580,7 +597,9 @@ export function SyncCenterPage() {
       );
       setRemoveModal(null);
       setAlsoTrash(false);
-      await loadAll();
+      await loadAll({ silent: true });
+      setSelectedST(new Set());
+      setSelectedRP(new Set());
     } catch (err) {
       notify(err instanceof Error ? err.message : "移除失败", "error");
     } finally {
@@ -614,25 +633,58 @@ export function SyncCenterPage() {
   };
 
   const handleTestTarget = async (t: SyncTargetType) => {
+    if (testingTarget === t) return;
     setTestingTarget(t);
+    setActionResult({
+      status: "pending",
+      target: t,
+      text: `正在测试 ${t === "sillytavern" ? "SillyTavern 插件" : "RP-Hub 服务端"} 连接...`,
+    });
     try {
       const res = await api.testSyncTarget(t);
       notify(res.message, res.reachable ? "success" : "error");
-      await loadAll();
+      setActionResult({
+        status: res.reachable ? "success" : "error",
+        target: t,
+        text: res.message,
+      });
+      await loadAll({ silent: true });
     } catch (err) {
-      notify(err instanceof Error ? err.message : "测试连接失败", "error");
+      const msg = err instanceof Error ? err.message : "测试连接失败";
+      notify(msg, "error");
+      setActionResult({ status: "error", target: t, text: `测试失败: ${msg}` });
     } finally {
       setTestingTarget(null);
     }
   };
 
   const handlePull = async (t: SyncTargetType) => {
+    if (pullingTarget === t) return;
+    setPullingTarget(t);
+    setActionResult({
+      status: "pending",
+      target: t,
+      text:
+        t === "sillytavern"
+          ? "正在向 SillyTavern 队列下发拉取指令..."
+          : "正在连接 RP-Hub 拉取并执行 MD5/哈希去重比对...",
+    });
     try {
       const res = await api.pullFromTarget(t);
-      notify(res.message);
-      await loadAll();
+      const isErr = res.mode === "direct" && res.message.startsWith("拉取失败");
+      notify(res.message, isErr ? "error" : "success");
+      setActionResult({
+        status: isErr ? "error" : "success",
+        target: t,
+        text: res.message,
+      });
+      await loadAll({ silent: true });
     } catch (err) {
-      notify(err instanceof Error ? err.message : "触发拉取失败", "error");
+      const msg = err instanceof Error ? err.message : "触发拉取失败";
+      notify(msg, "error");
+      setActionResult({ status: "error", target: t, text: `拉取失败: ${msg}` });
+    } finally {
+      setPullingTarget(null);
     }
   };
 
@@ -1016,17 +1068,26 @@ export function SyncCenterPage() {
                     disabled={testingTarget === activeTarget}
                     title="测试连接"
                   >
-                    <PlugZap className="h-3.5 w-3.5" />
-                    测试
+                    {testingTarget === activeTarget ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <PlugZap className="h-3.5 w-3.5" />
+                    )}
+                    {testingTarget === activeTarget ? "测试中..." : "测试"}
                   </Button>
                   <Button
                     size="sm"
                     variant="ghost"
                     onClick={() => void handlePull(activeTarget)}
+                    disabled={pullingTarget === activeTarget}
                     title="拉取远端卡片与标签"
                   >
-                    <DownloadCloud className="h-3.5 w-3.5" />
-                    拉取
+                    {pullingTarget === activeTarget ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <DownloadCloud className="h-3.5 w-3.5" />
+                    )}
+                    {pullingTarget === activeTarget ? "拉取中..." : "拉取"}
                   </Button>
                   <Button
                     size="sm"
@@ -1038,6 +1099,39 @@ export function SyncCenterPage() {
                   </Button>
                 </div>
               </div>
+
+              {actionResult && actionResult.target === activeTarget && (
+                <div
+                  className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                    actionResult.status === "pending"
+                      ? "border-indigo-300/70 bg-indigo-500/10 text-indigo-700 dark:border-indigo-500/40 dark:text-indigo-200"
+                      : actionResult.status === "success"
+                        ? "border-emerald-300/70 bg-emerald-500/10 text-emerald-700 dark:border-emerald-500/40 dark:text-emerald-200"
+                        : "border-rose-300/70 bg-rose-500/10 text-rose-700 dark:border-rose-500/40 dark:text-rose-200"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {actionResult.status === "pending" ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : actionResult.status === "success" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="break-words">{actionResult.text}</span>
+                  </div>
+                  {actionResult.status !== "pending" && (
+                    <button
+                      type="button"
+                      onClick={() => setActionResult(null)}
+                      className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+                      title="关闭提示"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="flex items-center gap-2">
                 <div className="relative flex-1">

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.db.models import Card, CardTag, CardVersion, Tag
 from app.schemas import CardVersionDetail, CardVersionItem, RestoreVersionResponse
+from app.services.card_hash import compute_content_hash
 from app.services.card_service import (
     _extract_card_counts,
     _get_or_create_tag,
@@ -147,6 +148,7 @@ def restore_version(
     restored_data = copy.deepcopy(target.snapshot_data or {})
     inner = restored_data.get("data") if isinstance(restored_data.get("data"), dict) else restored_data
     card.card_data = restored_data
+    card.content_hash = compute_content_hash(restored_data)
     card.name = str(inner.get("name") or restored_data.get("name") or card.name).strip()[:255] or card.name
     card.description = str(inner.get("description") or restored_data.get("description") or "")
     card.creator = str(inner.get("creator") or restored_data.get("creator") or "").strip()[:255]

@@ -35,8 +35,20 @@ import type {
   TagItem,
 } from "@/types";
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+async function request<T>(url: string, init?: RequestInit, timeoutMs = 45000): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, signal: init?.signal ?? controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("请求超时，请检查后端服务或目标节点连通性");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
   if (!res.ok) {
     let message = `请求失败 (${res.status})`;
     try {

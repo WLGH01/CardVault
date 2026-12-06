@@ -23,6 +23,7 @@ from app.schemas import (
     ImportFileResult,
     TagItem,
 )
+from app.services.card_hash import compute_content_hash, compute_file_md5
 from app.services.png_card import (
     CardParseError,
     build_placeholder_png,
@@ -200,6 +201,8 @@ def import_card_file(
         platform_support=platform_support if platform_support in {"sillytavern", "rphub", "both"} else "both",
         rating=0.0,
         file_size=len(raw_bytes),
+        file_md5=compute_file_md5(raw_bytes),
+        content_hash=compute_content_hash(parsed.card_data),
         is_deleted=False,
         created_at=now,
         updated_at=now,
@@ -551,6 +554,7 @@ def save_card_content(
     inner = merged_data.get("data") if isinstance(merged_data.get("data"), dict) else merged_data
 
     card.card_data = merged_data
+    card.content_hash = compute_content_hash(merged_data)
     card.name = str(inner.get("name") or card.name).strip()[:255] or card.name
     card.description = str(inner.get("description") or "")
     card.creator = str(inner.get("creator") or "").strip()[:255]

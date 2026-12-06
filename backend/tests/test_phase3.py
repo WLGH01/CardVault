@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from io import BytesIO
 from pathlib import Path
@@ -398,3 +399,129 @@ def test_st_report_same_name_variants_and_push_dedup(client):
 
     nora_tags = {t["name"] for t in tc.get(f"/api/cards/{nora_id}").json()["tags"]}
     assert {"Original", "TagA", "TagB", "TagC", "TagD", "FromVariant", "ExtraDupTag"} <= nora_tags
+
+
+def test_pull_and_push_deduplicate_by_md5_and_content_hash(client):
+    tc, settings = client
+    headers = {"X-API-Key": "phase3-secret-key"}
+
+    # 1. Import a card with rich body content, then rename it locally in CardVault
+    img = Image.new("RGB", (32, 32), color=(90, 40, 120))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    orig_data = {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": {
+            "name": "Celeste",
+            "description": "A time-traveling archivist who guards forgotten star charts.",
+            "personality": "Curious, calm, witty",
+            "scenario": "Observatory above the clouds",
+            "first_mes": "Welcome to the Star Archive. Which era are you searching for?",
+            "tags": ["SciFi"],
+        },
+    }
+    orig_png = embed_card_in_png(buf.getvalue(), orig_data)
+    imp = tc.post(
+        "/api/cards/import",
+        files=[("files", ("celeste.png", orig_png, "image/png"))],
+        data={"platform_support": "both"},
+    ).json()
+    celeste_id = imp["results"][0]["card"]["id"]
+
+    # Rename local card in CardVault without changing description/first_mes
+    tc.patch(f"/api/cards/{celeste_id}", json={"name": "塞莱斯特（汉化版）"})
+
+    # 2. SillyTavern pushes exact same PNG file under a new remote_id -> deduplicated by file_md5!
+    push_md5 = tc.post(
+        "/api/sync/external/push-card",
+        headers=headers,
+        files={"file": ("celeste_st.png", orig_png, "image/png")},
+        data={"target_type": "sillytavern", "remote_id": "celeste_st.png", "tags": "STTag"},
+    )
+    assert push_md5.status_code == 200
+    assert push_md5.json()["imported"] is False
+    assert push_md5.json()["deduplicated"] is True
+    assert push_md5.json()["card_id"] == celeste_id
+    assert tc.get("/api/cards").json()["total"] == 1
+
+    # 3. SillyTavern pushes re-encoded PNG (different file_md5, different name/tags) -> deduplicated by body_hash!
+    repacked_data = {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": {**orig_data["data"], "name": "Celeste Alt", "tags": ["DifferentTag"]},
+    }
+    repacked_png = embed_card_in_png(buf.getvalue(), repacked_data)
+    push_hash = tc.post(
+        "/api/sync/external/push-card",
+        headers=headers,
+        files={"file": ("celeste_alt.png", repacked_png, "image/png")},
+        data={"target_type": "sillytavern", "remote_id": "celeste_alt.png", "tags": "HashTag"},
+    )
+    assert push_hash.status_code == 200
+    assert push_hash.json()["imported"] is False
+    assert push_hash.json()["deduplicated"] is True
+    assert push_hash.json()["card_id"] == celeste_id
+    assert tc.get("/api/cards").json()["total"] == 1
+
+    # 4. RP-Hub pull returns renamed card matching same PNG/body + 2 duplicate remote entries for a new card
+    tc.put(
+        "/api/sync/targets/rphub",
+        json={"endpoint_url": "http://mock-rphub.local", "api_key": "rp-dedup-key"},
+    )
+    brand_new_data = {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": {
+            "name": "Orion",
+            "description": "Deep sea navigator aboard a brass bathysphere.",
+            "first_mes": "Depth gauge reads four thousand meters.",
+            "tags": ["Steampunk"],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/sync/list":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "cards": [
+                        {
+                            "remote_id": "rp_celeste_md5",
+                            "name": "Celeste From RPHub",
+                            "tags": ["RPHubTag"],
+                            "png_base64": base64.b64encode(orig_png).decode("ascii"),
+                        },
+                        {
+                            "remote_id": "rp_orion_1",
+                            "name": "Orion",
+                            "tags": ["Steampunk"],
+                            "card_data": brand_new_data,
+                        },
+                        {
+                            "remote_id": "rp_orion_2",
+                            "name": "Orion Copy",
+                            "tags": ["Steampunk"],
+                            "card_data": brand_new_data,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    SessionFactory = get_session_factory()
+    with SessionFactory() as db:
+        res = pull_from_target(db, settings, "rphub", http_client=mock_client)
+        assert res.matched_count == 2  # Celeste matched local + Orion copy 2 matched Orion copy 1
+        assert res.imported_count == 1  # Only 1 Orion imported
+    mock_client.close()
+
+    assert tc.get("/api/cards").json()["total"] == 2
+
+    # 5. Repeated SillyTavern pull queues at most one pending pull_all command
+    p1 = tc.post("/api/sync/pull/sillytavern")
+    p2 = tc.post("/api/sync/pull/sillytavern")
+    assert p1.status_code == 200 and p2.status_code == 200
+    assert p1.json()["queued_command_id"] == p2.json()["queued_command_id"]

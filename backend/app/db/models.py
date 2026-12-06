@@ -42,6 +42,8 @@ class Card(Base):
     )
     rating: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, index=True)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    file_md5: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="", index=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
