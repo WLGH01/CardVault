@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "@/api/client";
+import { api, triggerAutoSync } from "@/api/client";
 import { useTheme } from "@/contexts/ThemeContext";
 
 interface LayoutProps {
@@ -61,6 +61,10 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
       .then((s) => setTrashCount(s.trash_count))
       .catch(() => {});
   }, [trashCountOverride]);
+
+  useEffect(() => {
+    void triggerAutoSync({ cooldownMs: 8000 });
+  }, []);
 
   useEffect(() => {
     setMobileOpen(false);

@@ -23,12 +23,13 @@ import {
   UserSquare2,
   X,
 } from "lucide-react";
-import { api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
+import { SYNC_COMPLETED_EVENT, api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
 import type {
   CardDetail,
   CardSummary,
   ImportFileResult,
   PlatformSupport,
+  SyncAutoResponse,
   TagItem,
 } from "@/types";
 import { Badge, platformLabel } from "@/components/ui/Badge";
@@ -347,6 +348,22 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
   useEffect(() => {
     void loadCards();
+  }, [loadCards]);
+
+  useEffect(() => {
+    const onSynced = (evt: Event) => {
+      const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
+      if (
+        detail &&
+        (detail.rphub.imported_count > 0 ||
+          detail.rphub.removed_count > 0 ||
+          detail.rphub.matched_count > 0)
+      ) {
+        void loadCards();
+      }
+    };
+    window.addEventListener(SYNC_COMPLETED_EVENT, onSynced);
+    return () => window.removeEventListener(SYNC_COMPLETED_EVENT, onSynced);
   }, [loadCards]);
 
   useEffect(() => {

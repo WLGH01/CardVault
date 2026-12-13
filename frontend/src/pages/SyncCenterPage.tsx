@@ -38,9 +38,10 @@ import {
   UserSquare2,
   X,
 } from "lucide-react";
-import { api, formatDateTime, getThumbUrl } from "@/api/client";
+import { SYNC_COMPLETED_EVENT, api, formatDateTime, getThumbUrl, triggerAutoSync } from "@/api/client";
 import type {
   CardSummary,
+  SyncAutoResponse,
   SyncDeployedCard,
   SyncOverviewResponse,
   SyncTargetConfig,
@@ -423,6 +424,7 @@ export function SyncCenterPage() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [testingTarget, setTestingTarget] = useState<SyncTargetType | null>(null);
   const [pullingTarget, setPullingTarget] = useState<SyncTargetType | null>(null);
+  const [autoSyncing, setAutoSyncing] = useState(false);
   const [actionResult, setActionResult] = useState<{
     status: "pending" | "success" | "error";
     target: SyncTargetType;
@@ -436,6 +438,7 @@ export function SyncCenterPage() {
   const overviewRef = useRef<SyncOverviewResponse | null>(null);
   const vaultCardsRef = useRef<CardSummary[]>([]);
   const inFlightMutationsRef = useRef(0);
+  const prevDeployedSigRef = useRef<string | null>(null);
 
   overviewRef.current = overview;
   vaultCardsRef.current = vaultCards;
@@ -552,6 +555,54 @@ export function SyncCenterPage() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const runAutoSync = useCallback(
+    async (options?: { force?: boolean; cooldownMs?: number }) => {
+      setAutoSyncing(true);
+      try {
+        const res = await triggerAutoSync({
+          force: options?.force ?? false,
+          cooldownMs: options?.cooldownMs ?? 8000,
+        });
+        if (res && inFlightMutationsRef.current === 0) {
+          await refreshOverview();
+          if (
+            res.rphub.imported_count > 0 ||
+            res.rphub.removed_count > 0 ||
+            res.rphub.matched_count > 0
+          ) {
+            await loadVaultCards({ silent: true });
+          }
+        }
+        return res;
+      } finally {
+        setAutoSyncing(false);
+      }
+    },
+    [refreshOverview, loadVaultCards],
+  );
+
+  useEffect(() => {
+    void runAutoSync({ cooldownMs: 8000 });
+  }, [runAutoSync]);
+
+  useEffect(() => {
+    const onSynced = (evt: Event) => {
+      if (inFlightMutationsRef.current > 0) return;
+      const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
+      void refreshOverview();
+      if (
+        detail &&
+        (detail.rphub.imported_count > 0 ||
+          detail.rphub.removed_count > 0 ||
+          detail.rphub.matched_count > 0)
+      ) {
+        void loadVaultCards({ silent: true });
+      }
+    };
+    window.addEventListener(SYNC_COMPLETED_EVENT, onSynced);
+    return () => window.removeEventListener(SYNC_COMPLETED_EVENT, onSynced);
+  }, [refreshOverview, loadVaultCards]);
 
   const loadMoreVault = useCallback(async () => {
     if (loadingMore || vaultCards.length >= vaultTotal) return;
@@ -932,6 +983,26 @@ export function SyncCenterPage() {
   const stAllCards = overview?.sillytavern_cards ?? [];
   const rpAllCards = overview?.rphub_cards ?? [];
 
+  const deployedSignature = useMemo(() => {
+    const stSig = stAllCards.map((c) => `${c.card_id}:${c.sync_state}`).join(",");
+    const rpSig = rpAllCards.map((c) => `${c.card_id}:${c.sync_state}`).join(",");
+    return `${stSig}|${rpSig}`;
+  }, [stAllCards, rpAllCards]);
+
+  useEffect(() => {
+    if (!overview) return;
+    if (prevDeployedSigRef.current === null) {
+      prevDeployedSigRef.current = deployedSignature;
+      return;
+    }
+    if (prevDeployedSigRef.current !== deployedSignature) {
+      prevDeployedSigRef.current = deployedSignature;
+      if (inFlightMutationsRef.current === 0) {
+        void loadVaultCards({ silent: true });
+      }
+    }
+  }, [overview, deployedSignature, loadVaultCards]);
+
   const hasPendingSync = useMemo(() => {
     const anyTargetPending = (overview?.targets ?? []).some((t) => t.pending_commands > 0);
     const anyCardPending =
@@ -967,6 +1038,7 @@ export function SyncCenterPage() {
       if (document.visibilityState === "visible") {
         if (inFlightMutationsRef.current === 0) {
           void refreshOverview();
+          void runAutoSync({ cooldownMs: 12000 });
         }
         schedule();
       } else if (timerId !== null) {
@@ -982,7 +1054,7 @@ export function SyncCenterPage() {
       if (timerId !== null) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [hasPendingSync, activeDrag, refreshOverview]);
+  }, [hasPendingSync, activeDrag, refreshOverview, runAutoSync]);
 
   const filteredDeployed: SyncDeployedCard[] = useMemo(() => {
     const list = activeTarget === "sillytavern" ? stAllCards : rpAllCards;
@@ -1172,9 +1244,16 @@ export function SyncCenterPage() {
             接入与密钥
           </Button>
 
-          <Button variant="secondary" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-            刷新
+          <Button
+            variant="secondary"
+            onClick={() => {
+              void loadAll();
+              void runAutoSync({ force: true });
+            }}
+            disabled={loading || autoSyncing}
+          >
+            <RefreshCw className={`h-4 w-4 ${loading || autoSyncing ? "animate-spin" : ""}`} />
+            {autoSyncing ? "同步中..." : "刷新"}
           </Button>
         </div>
       </div>

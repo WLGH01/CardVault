@@ -15,6 +15,7 @@ from app.db.database import get_session_factory
 from app.main import create_app
 from app.services.png_card import embed_card_in_png, parse_png_card
 from app.services.sync_service import (
+    auto_sync_targets,
     deploy_cards_to_target,
     pull_from_target,
     remove_cards_from_target,
@@ -525,3 +526,135 @@ def test_pull_and_push_deduplicate_by_md5_and_content_hash(client):
     p2 = tc.post("/api/sync/pull/sillytavern")
     assert p1.status_code == 200 and p2.status_code == 200
     assert p1.json()["queued_command_id"] == p2.json()["queued_command_id"]
+
+
+def test_auto_sync_and_remote_deletion_reconciliation(client):
+    tc, settings = client
+    headers = {"X-API-Key": "phase3-secret-key"}
+
+    # 1. Offline ST & unconfigured RP-Hub -> auto-sync does NOT leave stuck pending commands
+    auto0 = tc.post("/api/sync/auto-sync")
+    assert auto0.status_code == 200
+    body0 = auto0.json()
+    assert body0["sillytavern"]["queued_command_id"] is None
+    ov0 = tc.get("/api/sync/overview").json()
+    st_cfg0 = next(t for t in ov0["targets"] if t["type"] == "sillytavern")
+    assert st_cfg0["pending_commands"] == 0
+
+    # 2. Configure RP-Hub & simulate two remote cards, then remove one on RP-Hub
+    tc.put(
+        "/api/sync/targets/rphub",
+        json={"endpoint_url": "http://mock-rphub.local", "api_key": "rp-auto-key"},
+    )
+    remote_cards: list[dict] = [
+        {
+            "remote_id": "rp_alpha",
+            "name": "Alpha",
+            "tags": ["Auto"],
+            "card_data": {
+                "spec": "chara_card_v2",
+                "data": {"name": "Alpha", "description": "First card", "tags": ["Auto"]},
+            },
+        },
+        {
+            "remote_id": "rp_beta",
+            "name": "Beta",
+            "tags": ["Auto"],
+            "card_data": {
+                "spec": "chara_card_v2",
+                "data": {"name": "Beta", "description": "Second card", "tags": ["Auto"]},
+            },
+        },
+    ]
+    fail_mode = {"down": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if fail_mode["down"]:
+            raise httpx.ConnectError("connection refused", request=request)
+        if request.url.path == "/api/sync/list":
+            return httpx.Response(200, json={"ok": True, "cards": remote_cards})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    SessionFactory = get_session_factory()
+
+    # Bring ST online via heartbeat
+    assert tc.get("/api/sync/external/ping?target=sillytavern", headers=headers).status_code == 200
+
+    with SessionFactory() as db:
+        res1 = auto_sync_targets(db, settings, http_client=mock_client)
+        assert res1.rphub.imported_count == 2
+        assert res1.sillytavern.queued_command_id is not None
+
+    ov1 = tc.get("/api/sync/overview").json()
+    assert len(ov1["rphub_cards"]) == 2
+
+    # Remove Beta on RP-Hub -> next auto-sync cleans up RP-Hub mapping without deleting Vault card
+    remote_cards = [remote_cards[0]]
+    with SessionFactory() as db:
+        res2 = auto_sync_targets(db, settings, http_client=mock_client)
+        assert res2.rphub.matched_count == 1
+        assert res2.rphub.removed_count == 1
+
+    ov2 = tc.get("/api/sync/overview").json()
+    assert len(ov2["rphub_cards"]) == 1
+    assert ov2["rphub_cards"][0]["card"]["name"] == "Alpha"
+    assert tc.get("/api/cards").json()["total"] == 2
+
+    # Unreachable RP-Hub sets error status gracefully without throwing
+    fail_mode["down"] = True
+    with SessionFactory() as db:
+        res_err = auto_sync_targets(db, settings, http_client=mock_client)
+        assert res_err.rphub.message.startswith("拉取失败")
+    mock_client.close()
+
+    ov_err = tc.get("/api/sync/overview").json()
+    rp_cfg = next(t for t in ov_err["targets"] if t["type"] == "rphub")
+    assert rp_cfg["status"] == "error"
+
+    # 3. ST full-snapshot report reconciles deleted ST cards while protecting pending deploys
+    cards_in_vault = tc.get("/api/cards").json()["items"]
+    alpha_id = next(c["id"] for c in cards_in_vault if c["name"] == "Alpha")
+    beta_id = next(c["id"] for c in cards_in_vault if c["name"] == "Beta")
+
+    # Push Alpha & Beta as synced in ST, plus queue a deploy for a third card Gamma
+    gamma_png = _make_card_png("Gamma", ["Pending"])
+    gamma_id = tc.post(
+        "/api/cards/import",
+        files=[("files", ("gamma.png", gamma_png, "image/png"))],
+        data={"platform_support": "both"},
+    ).json()["results"][0]["card"]["id"]
+    tc.post("/api/sync/deploy", json={"target_type": "sillytavern", "card_ids": [gamma_id]})
+
+    rep1 = tc.post(
+        "/api/sync/external/report",
+        headers=headers,
+        json={
+            "target_type": "sillytavern",
+            "is_full_snapshot": True,
+            "cards": [
+                {"remote_id": "Alpha.png", "name": "Alpha", "card_id": alpha_id, "tags": []},
+                {"remote_id": "Beta.png", "name": "Beta", "card_id": beta_id, "tags": []},
+            ],
+        },
+    )
+    assert rep1.status_code == 200
+    assert len(tc.get("/api/sync/overview").json()["sillytavern_cards"]) == 3
+
+    # Now Beta was removed locally in ST; full snapshot reports only Alpha -> Beta unmapped, Gamma pending kept
+    rep2 = tc.post(
+        "/api/sync/external/report",
+        headers=headers,
+        json={
+            "target_type": "sillytavern",
+            "is_full_snapshot": True,
+            "cards": [
+                {"remote_id": "Alpha.png", "name": "Alpha", "card_id": alpha_id, "tags": []},
+            ],
+        },
+    )
+    assert rep2.status_code == 200
+    st_after = tc.get("/api/sync/overview").json()["sillytavern_cards"]
+    st_names = {item["card"]["name"] for item in st_after}
+    assert st_names == {"Alpha", "Gamma"}
+    assert tc.get("/api/cards").json()["total"] == 3

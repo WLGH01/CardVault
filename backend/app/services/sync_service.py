@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import json
 import secrets
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -18,6 +19,7 @@ from app.db.models import Card, CardTag, CardVersion, SyncCommand, SyncMapping, 
 from app.schemas import (
     ExternalReportRequest,
     ExternalReportResponse,
+    SyncAutoResponse,
     SyncCommandAckRequest,
     SyncCommandItem,
     SyncDeployedCard,
@@ -44,6 +46,7 @@ from app.services.card_service import (
 from app.services.png_card import CardParseError, parse_card_file
 
 ONLINE_HEARTBEAT_WINDOW = timedelta(seconds=120)
+_RPHUB_PULL_LOCK = threading.Lock()
 
 
 def _utcnow() -> datetime:
@@ -897,6 +900,35 @@ def test_target_connection(
             client_ctx.close()
 
 
+def _reconcile_stale_mappings(
+    db: Session,
+    target_id: str,
+    keep_card_ids: set[str],
+    *,
+    keep_remote_ids: set[str] | None = None,
+    protected_card_ids: set[str] | None = None,
+) -> int:
+    """Remove non-pending SyncMapping rows for cards no longer present on the remote client."""
+    existing_mappings = (
+        db.execute(select(SyncMapping).where(SyncMapping.target_id == target_id))
+        .scalars()
+        .all()
+    )
+    removed = 0
+    keep_remotes = keep_remote_ids or set()
+    protected = protected_card_ids or set()
+    for mapping in existing_mappings:
+        if mapping.remote_id.startswith("pending:"):
+            continue
+        if mapping.card_id in keep_card_ids or mapping.card_id in protected:
+            continue
+        if mapping.remote_id in keep_remotes:
+            continue
+        db.delete(mapping)
+        removed += 1
+    return removed
+
+
 def pull_from_target(
     db: Session,
     settings: Settings,
@@ -908,7 +940,7 @@ def pull_from_target(
     target = targets[target_type]
     now = _utcnow()
 
-    if target_type == "sillytavern" or not target.endpoint_url.strip():
+    if target_type == "sillytavern":
         existing_pull = (
             db.execute(
                 select(SyncCommand).where(
@@ -946,149 +978,218 @@ def pull_from_target(
             message="已加入同步队列，等待 SillyTavern 插件拉取并上报本地角色卡（支持 MD5/哈希去重）",
         )
 
-    hash_index = _build_sync_hash_index(db, settings)
-    client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
-    should_close = http_client is None
-    matched_count = 0
-    imported_count = 0
-    tag_cache: dict[str, set[int]] = {}
-    try:
-        resp = client_ctx.get(
-            f"{target.endpoint_url}/api/sync/list",
-            headers=_rphub_headers(target),
+    if not target.endpoint_url.strip():
+        return SyncPullResponse(
+            target_type=target_type,
+            mode="direct",
+            message="请先配置 RP-Hub 服务端地址",
         )
-        if resp.status_code >= 400:
-            target.status = "error"
-            db.commit()
-            return SyncPullResponse(
-                target_type=target_type,
-                mode="direct",
-                message=f"拉取失败: HTTP {resp.status_code}",
-            )
-        payload = resp.json() if resp.content else {}
 
-        remote_cards = payload.get("cards") if isinstance(payload, dict) else []
-        if not isinstance(remote_cards, list):
-            remote_cards = []
-
-        for item in remote_cards:
-            if not isinstance(item, dict):
-                continue
-            remote_id = str(item.get("remote_id") or item.get("uuid") or item.get("id") or "").strip()
-            name = str(item.get("name") or "").strip()
-            if not remote_id and not name:
-                continue
-
-            item_tags = item.get("tags") if isinstance(item.get("tags"), list) else []
-
-            raw_bytes: bytes | None = None
-            filename = f"{name or remote_id or 'rphub_card'}.json"
-            if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
-                try:
-                    raw_bytes = base64.b64decode(item["png_base64"])
-                    filename = f"{name or remote_id}.png"
-                except Exception:
-                    raw_bytes = None
-            if raw_bytes is None and isinstance(item.get("card_data"), dict):
-                raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
-
-            item_card_data: dict[str, Any] | None = (
-                item["card_data"] if isinstance(item.get("card_data"), dict) else None
-            )
-            effective_name = name
-            if item_card_data is None and raw_bytes is not None:
-                try:
-                    parsed_item = parse_card_file(filename, raw_bytes)
-                    item_card_data = parsed_item.card_data
-                    if not effective_name:
-                        effective_name = parsed_item.name
-                except CardParseError:
-                    item_card_data = None
-
-            item_file_md5 = compute_file_md5(raw_bytes) if raw_bytes is not None else None
-            item_content_hash = (
-                compute_content_hash(item_card_data) if item_card_data is not None else None
-            )
-            item_body_hash = compute_body_hash(item_card_data) if item_card_data is not None else None
-
-            card: Card | None = None
-            if remote_id:
-                existing_map = (
-                    db.execute(
-                        select(SyncMapping).where(
-                            SyncMapping.target_id == target.id,
-                            SyncMapping.remote_id == remote_id,
-                        )
-                    )
-                    .scalars()
-                    .first()
+    with _RPHUB_PULL_LOCK:
+        hash_index = _build_sync_hash_index(db, settings)
+        client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
+        should_close = http_client is None
+        matched_count = 0
+        imported_count = 0
+        removed_count = 0
+        seen_card_ids: set[str] = set()
+        tag_cache: dict[str, set[int]] = {}
+        try:
+            try:
+                resp = client_ctx.get(
+                    f"{target.endpoint_url}/api/sync/list",
+                    headers=_rphub_headers(target),
                 )
-                if existing_map is not None:
-                    candidate = db.get(Card, existing_map.card_id)
+                if resp.status_code >= 400:
+                    target.status = "error"
+                    db.commit()
+                    return SyncPullResponse(
+                        target_type=target_type,
+                        mode="direct",
+                        message=f"拉取失败: HTTP {resp.status_code}",
+                    )
+                payload = resp.json() if resp.content else {}
+            except Exception as exc:
+                target.status = "error"
+                db.commit()
+                return SyncPullResponse(
+                    target_type=target_type,
+                    mode="direct",
+                    message=f"拉取失败: {exc}",
+                )
+
+            has_valid_card_list = isinstance(payload, dict) and isinstance(payload.get("cards"), list)
+            remote_cards = payload.get("cards") if has_valid_card_list else []
+
+            for item in remote_cards:
+                if not isinstance(item, dict):
+                    continue
+                remote_id = str(item.get("remote_id") or item.get("uuid") or item.get("id") or "").strip()
+                name = str(item.get("name") or "").strip()
+                if not remote_id and not name:
+                    continue
+
+                item_tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+
+                raw_bytes: bytes | None = None
+                filename = f"{name or remote_id or 'rphub_card'}.json"
+                if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                    try:
+                        raw_bytes = base64.b64decode(item["png_base64"])
+                        filename = f"{name or remote_id}.png"
+                    except Exception:
+                        raw_bytes = None
+                if raw_bytes is None and isinstance(item.get("card_data"), dict):
+                    raw_bytes = json.dumps(item["card_data"], ensure_ascii=False).encode("utf-8")
+
+                item_card_data: dict[str, Any] | None = (
+                    item["card_data"] if isinstance(item.get("card_data"), dict) else None
+                )
+                effective_name = name
+                if item_card_data is None and raw_bytes is not None:
+                    try:
+                        parsed_item = parse_card_file(filename, raw_bytes)
+                        item_card_data = parsed_item.card_data
+                        if not effective_name:
+                            effective_name = parsed_item.name
+                    except CardParseError:
+                        item_card_data = None
+
+                item_file_md5 = compute_file_md5(raw_bytes) if raw_bytes is not None else None
+                item_content_hash = (
+                    compute_content_hash(item_card_data) if item_card_data is not None else None
+                )
+                item_body_hash = compute_body_hash(item_card_data) if item_card_data is not None else None
+
+                card: Card | None = None
+                if remote_id:
+                    existing_map = (
+                        db.execute(
+                            select(SyncMapping).where(
+                                SyncMapping.target_id == target.id,
+                                SyncMapping.remote_id == remote_id,
+                            )
+                        )
+                        .scalars()
+                        .first()
+                    )
+                    if existing_map is not None:
+                        candidate = db.get(Card, existing_map.card_id)
+                        if candidate is not None and not candidate.is_deleted:
+                            card = candidate
+
+                if card is None and item.get("card_id"):
+                    candidate = db.get(Card, str(item["card_id"]))
                     if candidate is not None and not candidate.is_deleted:
                         card = candidate
 
-            if card is None and item.get("card_id"):
-                candidate = db.get(Card, str(item["card_id"]))
-                if candidate is not None and not candidate.is_deleted:
-                    card = candidate
+                if card is None:
+                    card = hash_index.find_match(
+                        file_md5=item_file_md5,
+                        content_hash=item_content_hash,
+                        body_hash=item_body_hash,
+                    )
 
-            if card is None:
-                card = hash_index.find_match(
-                    file_md5=item_file_md5,
-                    content_hash=item_content_hash,
-                    body_hash=item_body_hash,
-                )
+                if card is None and effective_name:
+                    card = _find_existing_card_by_name(db, effective_name)
 
-            if card is None and effective_name:
-                card = _find_existing_card_by_name(db, effective_name)
+                if card is not None and not card.is_deleted:
+                    _upsert_mapping(db, card.id, target.id, remote_id or card.id)
+                    _upgrade_platform_support(card, "rphub")
+                    _sync_tags_for_card(db, card.id, item_tags, source="st_import", tag_cache=tag_cache)
+                    if not _card_has_avatar_file(settings, card):
+                        avatar_bytes = None
+                        if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
+                            try:
+                                avatar_bytes = base64.b64decode(item["png_base64"])
+                            except Exception:
+                                avatar_bytes = None
+                        if avatar_bytes is None:
+                            avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
+                        _attach_avatar_if_missing(db, settings, card.id, avatar_bytes)
+                    seen_card_ids.add(card.id)
+                    matched_count += 1
+                elif raw_bytes is not None:
+                    imp = import_card_file(
+                        db,
+                        settings,
+                        filename,
+                        raw_bytes,
+                        platform_support="rphub",
+                        extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
+                    )
+                    if imp.success and imp.card is not None:
+                        _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+                        if not imp.card.has_avatar:
+                            avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
+                            _attach_avatar_if_missing(db, settings, imp.card.id, avatar_bytes)
+                        imported_db_card = db.get(Card, imp.card.id)
+                        if imported_db_card is not None:
+                            hash_index.register(imported_db_card)
+                        seen_card_ids.add(imp.card.id)
+                        imported_count += 1
 
-            if card is not None and not card.is_deleted:
-                _upsert_mapping(db, card.id, target.id, remote_id or card.id)
-                _upgrade_platform_support(card, "rphub")
-                _sync_tags_for_card(db, card.id, item_tags, source="st_import", tag_cache=tag_cache)
-                if not _card_has_avatar_file(settings, card):
-                    avatar_bytes = None
-                    if isinstance(item.get("png_base64"), str) and item["png_base64"].strip():
-                        try:
-                            avatar_bytes = base64.b64decode(item["png_base64"])
-                        except Exception:
-                            avatar_bytes = None
-                    if avatar_bytes is None:
-                        avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
-                    _attach_avatar_if_missing(db, settings, card.id, avatar_bytes)
-                matched_count += 1
-            elif raw_bytes is not None:
-                imp = import_card_file(
-                    db,
-                    settings,
-                    filename,
-                    raw_bytes,
-                    platform_support="rphub",
-                    extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
-                )
-                if imp.success and imp.card is not None:
-                    _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
-                    if not imp.card.has_avatar:
-                        avatar_bytes = _fetch_rphub_avatar_bytes(client_ctx, target, item, remote_id)
-                        _attach_avatar_if_missing(db, settings, imp.card.id, avatar_bytes)
-                    imported_db_card = db.get(Card, imp.card.id)
-                    if imported_db_card is not None:
-                        hash_index.register(imported_db_card)
-                    imported_count += 1
-    finally:
-        if should_close:
-            client_ctx.close()
+            if has_valid_card_list:
+                removed_count = _reconcile_stale_mappings(db, target.id, seen_card_ids)
+        finally:
+            if should_close:
+                client_ctx.close()
 
-    target.status = "online"
-    target.last_sync_at = now
-    db.commit()
-    return SyncPullResponse(
-        target_type=target_type,
-        mode="direct",
-        matched_count=matched_count,
-        imported_count=imported_count,
-        message=f"已完成 RP-Hub 同步：库内已存在去重 {matched_count} 张，新导入 {imported_count} 张",
+        target.status = "online"
+        target.last_sync_at = now
+        db.commit()
+        msg = f"已完成 RP-Hub 同步：库内已存在去重 {matched_count} 张，新导入 {imported_count} 张"
+        if removed_count > 0:
+            msg += f"，清理远端已移除 {removed_count} 张"
+        return SyncPullResponse(
+            target_type=target_type,
+            mode="direct",
+            matched_count=matched_count,
+            imported_count=imported_count,
+            removed_count=removed_count,
+            message=msg,
+        )
+
+
+def auto_sync_targets(
+    db: Session,
+    settings: Settings,
+    *,
+    force_st: bool = False,
+    http_client: httpx.Client | None = None,
+) -> SyncAutoResponse:
+    """Sync RP-Hub immediately (when configured) and trigger SillyTavern pull when online."""
+    targets = ensure_default_targets(db)
+    st_target = targets["sillytavern"]
+    rp_target = targets["rphub"]
+
+    if rp_target.endpoint_url.strip():
+        if http_client is not None:
+            rp_result = pull_from_target(db, settings, "rphub", http_client=http_client)
+        else:
+            with httpx.Client(timeout=httpx.Timeout(20.0, connect=4.0)) as fast_client:
+                rp_result = pull_from_target(db, settings, "rphub", http_client=fast_client)
+    else:
+        rp_result = SyncPullResponse(
+            target_type="rphub",
+            mode="direct",
+            message="未配置 RP-Hub 服务端地址，已跳过自动同步",
+        )
+
+    st_status = _compute_target_status(st_target)
+    if st_status == "online" or force_st:
+        st_result = pull_from_target(db, settings, "sillytavern")
+    else:
+        st_result = SyncPullResponse(
+            target_type="sillytavern",
+            mode="queued",
+            message="SillyTavern 插件当前离线，上线后将自动同步",
+        )
+
+    return SyncAutoResponse(
+        sillytavern=st_result,
+        rphub=rp_result,
+        synced_at=_utcnow(),
     )
 
 
@@ -1118,9 +1219,12 @@ def external_report_cards(
     matched_count = 0
     tags_synced_count = 0
     unmatched: list[str] = []
+    matched_card_ids: set[str] = set()
+    reported_remote_ids: set[str] = set()
     tag_cache: dict[str, set[int]] = {}
 
     for rc in payload.cards:
+        reported_remote_ids.add(rc.remote_id)
         card: Card | None = None
         if rc.card_id:
             card = db.get(Card, rc.card_id)
@@ -1145,9 +1249,33 @@ def external_report_cards(
             continue
 
         _upsert_mapping(db, card.id, target.id, rc.remote_id)
+        matched_card_ids.add(card.id)
         matched_count += 1
         tags_synced_count += _sync_tags_for_card(
             db, card.id, list(rc.tags), source="st_import", tag_cache=tag_cache
+        )
+
+    if payload.is_full_snapshot:
+        pending_deploy_ids = {
+            cmd.card_id
+            for cmd in db.execute(
+                select(SyncCommand).where(
+                    SyncCommand.target_id == target.id,
+                    SyncCommand.action == "deploy",
+                    SyncCommand.status == "pending",
+                    SyncCommand.card_id.is_not(None),
+                )
+            )
+            .scalars()
+            .all()
+            if cmd.card_id
+        }
+        _reconcile_stale_mappings(
+            db,
+            target.id,
+            matched_card_ids,
+            keep_remote_ids=reported_remote_ids,
+            protected_card_ids=pending_deploy_ids,
         )
 
     db.commit()

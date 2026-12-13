@@ -327,8 +327,15 @@ export interface SyncPullResponse {
   mode: "direct" | "queued";
   matched_count: number;
   imported_count: number;
+  removed_count: number;
   queued_command_id: string | null;
   message: string;
+}
+
+export interface SyncAutoResponse {
+  sillytavern: SyncPullResponse;
+  rphub: SyncPullResponse;
+  synced_at: string;
 }
 
 export type AIProviderType = "openai_compat" | "google_acp";

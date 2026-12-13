@@ -25,6 +25,7 @@ import type {
   PresetDetail,
   PresetListResponse,
   RestoreVersionResponse,
+  SyncAutoResponse,
   SyncDeployResponse,
   SyncOverviewResponse,
   SyncPullResponse,
@@ -402,6 +403,11 @@ export const api = {
       method: "POST",
     }),
 
+  autoSyncTargets: (forceSt = false) =>
+    request<SyncAutoResponse>(`/api/sync/auto-sync?force_st=${forceSt ? "true" : "false"}`, {
+      method: "POST",
+    }),
+
   listAIConfigs: () => request<AIConfigItem[]>("/api/ai/configs"),
 
   createAIConfig: (payload: {
@@ -481,3 +487,42 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 };
+
+export const SYNC_COMPLETED_EVENT = "cardvault:sync-completed";
+
+let activeAutoSyncPromise: Promise<SyncAutoResponse | null> | null = null;
+let lastAutoSyncCompletedAt = 0;
+
+export async function triggerAutoSync(options?: {
+  force?: boolean;
+  forceSt?: boolean;
+  cooldownMs?: number;
+}): Promise<SyncAutoResponse | null> {
+  const force = options?.force ?? false;
+  const forceSt = options?.forceSt ?? false;
+  const cooldownMs = options?.cooldownMs ?? 8000;
+
+  if (activeAutoSyncPromise) {
+    return activeAutoSyncPromise;
+  }
+  if (!force && Date.now() - lastAutoSyncCompletedAt < cooldownMs) {
+    return null;
+  }
+
+  activeAutoSyncPromise = (async () => {
+    try {
+      const res = await api.autoSyncTargets(forceSt);
+      lastAutoSyncCompletedAt = Date.now();
+      window.dispatchEvent(
+        new CustomEvent<SyncAutoResponse>(SYNC_COMPLETED_EVENT, { detail: res }),
+      );
+      return res;
+    } catch {
+      return null;
+    } finally {
+      activeAutoSyncPromise = null;
+    }
+  })();
+
+  return activeAutoSyncPromise;
+}

@@ -11,6 +11,7 @@ from app.db.database import get_db
 from app.schemas import (
     ExternalReportRequest,
     ExternalReportResponse,
+    SyncAutoResponse,
     SyncCommandAckRequest,
     SyncCommandItem,
     SyncDeployRequest,
@@ -26,6 +27,7 @@ from app.schemas import (
 )
 from app.services.card_service import export_card_bytes
 from app.services.sync_service import (
+    auto_sync_targets,
     deploy_cards_to_target,
     external_ack_command,
     external_list_pending_commands,
@@ -105,6 +107,15 @@ def trigger_pull_from_target(
     db: Session = Depends(get_db),
 ) -> SyncPullResponse:
     return pull_from_target(db, request.app.state.settings, target_type)
+
+
+@router.post("/auto-sync", response_model=SyncAutoResponse)
+def trigger_auto_sync(
+    request: Request,
+    force_st: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> SyncAutoResponse:
+    return auto_sync_targets(db, request.app.state.settings, force_st=force_st)
 
 
 # --- External Client Endpoints (X-API-Key Protected) ---

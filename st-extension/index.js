@@ -13,6 +13,10 @@ const DEFAULT_SETTINGS = Object.freeze({
 let pollTimer = null;
 let isSyncing = false;
 let visibilityListenerBound = false;
+let readyListenerBound = false;
+let stAppReady = false;
+let emptyPollCount = 0;
+let lastSyncedSignature = null;
 
 async function runWithConcurrency(items, limit, worker) {
   const results = new Array(items.length);
@@ -125,7 +129,30 @@ function extractCharacterTags(charObj, ctx) {
   return Array.from(tags);
 }
 
-async function reportLocalCharacters() {
+function computeCharactersSignature(ctx) {
+  const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  return characters
+    .filter((c) => c && c.avatar && String(c.avatar).trim())
+    .map((c) => {
+      const avatar = String(c.avatar).trim();
+      const name = String(c.name || "").trim();
+      const tags = extractCharacterTags(c, ctx).sort().join(",");
+      return `${avatar}\t${name}\t${tags}`;
+    })
+    .sort()
+    .join("\n");
+}
+
+function canSendFullSnapshot(ctx) {
+  const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  if (characters.some((c) => c && c.avatar && String(c.avatar).trim())) {
+    stAppReady = true;
+    return true;
+  }
+  return stAppReady && emptyPollCount >= 2;
+}
+
+async function reportLocalCharacters(options = {}) {
   const ctx = getContext();
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
   const cards = characters
@@ -143,6 +170,7 @@ async function reportLocalCharacters() {
   const payload = {
     target_type: "sillytavern",
     cards,
+    is_full_snapshot: Boolean(options.isFullSnapshot),
   };
 
   const resp = await vaultFetch("/api/sync/external/report", {
@@ -225,6 +253,7 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
       headers: getStHeaders(),
     });
     if (!pngResp.ok) {
+      appendLog(`跳过读取本地卡片 ${avatarFile}: HTTP ${pngResp.status}`);
       completed += 1;
       return;
     }
@@ -296,79 +325,104 @@ async function pollAndExecuteCommands() {
 
   isSyncing = true;
   let hadCommands = false;
+  let didPullAll = false;
   try {
     const resp = await vaultFetch("/api/sync/external/commands?target=sillytavern");
     const commands = await resp.json();
     setStatus(`在线 · 最近心跳 ${new Date().toLocaleTimeString()}`);
-    if (!Array.isArray(commands) || commands.length === 0) return;
+    if (Array.isArray(commands) && commands.length > 0) {
+      hadCommands = true;
+      const totalCmds = commands.length;
 
-    hadCommands = true;
-    const totalCmds = commands.length;
+      // Pre-download deploy PNG blobs concurrently when multiple deploy commands arrive
+      const deployCmds = commands.filter((c) => c.action === "deploy" && c.download_png_url);
+      const prefetchedBlobs = new Map();
+      if (deployCmds.length > 1) {
+        let downloaded = 0;
+        await runWithConcurrency(deployCmds, 3, async (cmd) => {
+          try {
+            const dlResp = await vaultFetch(cmd.download_png_url);
+            const pngBlob = await dlResp.blob();
+            prefetchedBlobs.set(cmd.id, pngBlob);
+          } catch (err) {
+            prefetchedBlobs.set(cmd.id, err instanceof Error ? err : new Error(String(err)));
+          } finally {
+            downloaded += 1;
+            setStatus(`下载同步资源 ${downloaded}/${deployCmds.length}...`);
+          }
+        });
+      }
 
-    // Pre-download deploy PNG blobs concurrently when multiple deploy commands arrive
-    const deployCmds = commands.filter((c) => c.action === "deploy" && c.download_png_url);
-    const prefetchedBlobs = new Map();
-    if (deployCmds.length > 1) {
-      let downloaded = 0;
-      await runWithConcurrency(deployCmds, 3, async (cmd) => {
+      let needReload = false;
+      let processed = 0;
+      for (const cmd of commands) {
+        processed += 1;
+        setStatus(`同步进度 ${processed}/${totalCmds}...`);
         try {
-          const dlResp = await vaultFetch(cmd.download_png_url);
-          const pngBlob = await dlResp.blob();
-          prefetchedBlobs.set(cmd.id, pngBlob);
+          if (cmd.action === "deploy" && cmd.download_png_url) {
+            let pngBlob = prefetchedBlobs.get(cmd.id);
+            if (pngBlob instanceof Error) {
+              throw pngBlob;
+            }
+            if (!pngBlob) {
+              const dlResp = await vaultFetch(cmd.download_png_url);
+              pngBlob = await dlResp.blob();
+            }
+            const safeName = `${(cmd.card_name || cmd.card_id || "card").replace(/[\\/:*?"<>|]/g, "_")}.png`;
+            const importedAvatar = await importPngToSillyTavern(pngBlob, safeName);
+            await ackCommand(cmd.id, "completed", importedAvatar || safeName);
+            appendLog(`已导入仓库卡片: ${cmd.card_name || cmd.card_id} -> ${importedAvatar || safeName}`);
+            needReload = true;
+          } else if (cmd.action === "remove" && cmd.remote_id) {
+            await deleteFromSillyTavern(cmd.remote_id);
+            await ackCommand(cmd.id, "completed", cmd.remote_id);
+            appendLog(`已从酒馆移除卡片: ${cmd.remote_id}`);
+            needReload = true;
+          } else if (cmd.action === "pull_all") {
+            const ctxNow = getContext();
+            const report = await reportLocalCharacters({ isFullSnapshot: canSendFullSnapshot(ctxNow) });
+            if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
+              await pushUnmatchedLocalCards(report.unmatched_remote_ids);
+            }
+            lastSyncedSignature = computeCharactersSignature(getContext());
+            didPullAll = true;
+            await ackCommand(cmd.id, "completed");
+          } else {
+            await ackCommand(cmd.id, "failed", "", `Unsupported command: ${cmd.action}`);
+          }
         } catch (err) {
-          prefetchedBlobs.set(cmd.id, err instanceof Error ? err : new Error(String(err)));
-        } finally {
-          downloaded += 1;
-          setStatus(`下载同步资源 ${downloaded}/${deployCmds.length}...`);
+          const msg = err instanceof Error ? err.message : String(err);
+          await ackCommand(cmd.id, "failed", "", msg).catch(() => {});
+          appendLog(`执行指令 ${cmd.id} 失败: ${msg}`);
         }
-      });
+      }
+
+      if (needReload) {
+        await refreshSillyTavernCharacters();
+        lastSyncedSignature = computeCharactersSignature(getContext());
+      }
+      setStatus(`在线 · 同步完成 ${new Date().toLocaleTimeString()}`);
     }
 
-    let needReload = false;
-    let processed = 0;
-    for (const cmd of commands) {
-      processed += 1;
-      setStatus(`同步进度 ${processed}/${totalCmds}...`);
-      try {
-        if (cmd.action === "deploy" && cmd.download_png_url) {
-          let pngBlob = prefetchedBlobs.get(cmd.id);
-          if (pngBlob instanceof Error) {
-            throw pngBlob;
-          }
-          if (!pngBlob) {
-            const dlResp = await vaultFetch(cmd.download_png_url);
-            pngBlob = await dlResp.blob();
-          }
-          const safeName = `${(cmd.card_name || cmd.card_id || "card").replace(/[\\/:*?"<>|]/g, "_")}.png`;
-          const importedAvatar = await importPngToSillyTavern(pngBlob, safeName);
-          await ackCommand(cmd.id, "completed", importedAvatar || safeName);
-          appendLog(`已导入仓库卡片: ${cmd.card_name || cmd.card_id} -> ${importedAvatar || safeName}`);
-          needReload = true;
-        } else if (cmd.action === "remove" && cmd.remote_id) {
-          await deleteFromSillyTavern(cmd.remote_id);
-          await ackCommand(cmd.id, "completed", cmd.remote_id);
-          appendLog(`已从酒馆移除卡片: ${cmd.remote_id}`);
-          needReload = true;
-        } else if (cmd.action === "pull_all") {
-          const report = await reportLocalCharacters();
-          if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
-            await pushUnmatchedLocalCards(report.unmatched_remote_ids);
-          }
-          await ackCommand(cmd.id, "completed");
-        } else {
-          await ackCommand(cmd.id, "failed", "", `Unsupported command: ${cmd.action}`);
+    // Automatically report & push new/changed/deleted local SillyTavern cards
+    if (s.autoPoll && !didPullAll) {
+      const ctxNow = getContext();
+      const currentSig = computeCharactersSignature(ctxNow);
+      if (currentSig.length > 0) {
+        stAppReady = true;
+      } else {
+        emptyPollCount += 1;
+      }
+      const ready = currentSig.length > 0 || (stAppReady && emptyPollCount >= 2);
+      if (ready && currentSig !== lastSyncedSignature) {
+        const report = await reportLocalCharacters({ isFullSnapshot: true });
+        if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
+          await pushUnmatchedLocalCards(report.unmatched_remote_ids);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await ackCommand(cmd.id, "failed", "", msg).catch(() => {});
-        appendLog(`执行指令 ${cmd.id} 失败: ${msg}`);
+        lastSyncedSignature = computeCharactersSignature(getContext());
+        setStatus(`在线 · 自动同步完成 ${new Date().toLocaleTimeString()}`);
       }
     }
-
-    if (needReload) {
-      await refreshSillyTavernCharacters();
-    }
-    setStatus(`在线 · 同步完成 ${new Date().toLocaleTimeString()}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setStatus(`连接异常: ${msg}`);
@@ -380,6 +434,14 @@ async function pollAndExecuteCommands() {
 
 function restartPollingTimer() {
   clearPollTimer();
+  const ctx = getContext();
+  if (!readyListenerBound && ctx?.eventSource && ctx?.eventTypes?.APP_READY) {
+    readyListenerBound = true;
+    ctx.eventSource.on(ctx.eventTypes.APP_READY, () => {
+      stAppReady = true;
+      void pollAndExecuteCommands();
+    });
+  }
   if (typeof document !== "undefined" && !visibilityListenerBound) {
     visibilityListenerBound = true;
     document.addEventListener("visibilitychange", () => {

@@ -350,8 +350,15 @@ class SyncPullResponse(BaseModel):
     mode: Literal["direct", "queued"]
     matched_count: int = 0
     imported_count: int = 0
+    removed_count: int = 0
     queued_command_id: str | None = None
     message: str
+
+
+class SyncAutoResponse(BaseModel):
+    sillytavern: SyncPullResponse
+    rphub: SyncPullResponse
+    synced_at: datetime
 
 
 class SyncCommandItem(BaseModel):
@@ -384,6 +391,7 @@ class ExternalReportedCard(BaseModel):
 class ExternalReportRequest(BaseModel):
     target_type: SyncTargetType = "sillytavern"
     cards: list[ExternalReportedCard] = Field(default_factory=list)
+    is_full_snapshot: bool = False
 
 
 class ExternalReportResponse(BaseModel):
