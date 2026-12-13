@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { RotateCcw, Search, Trash2, UserSquare2, X } from "lucide-react";
-import { api, formatBytes, formatDateTime } from "@/api/client";
+import { api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
 import type { CardSummary } from "@/types";
 import { Badge, platformLabel } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -178,7 +178,7 @@ export function TrashPage({ onTrashChange }: TrashPageProps) {
           {items.map((card) => {
             const checked = selected.has(card.id);
             const pInfo = platformLabel(card.platform_support);
-            const imgSrc = card.thumb_url || card.avatar_url;
+            const imgSrc = getThumbUrl(card, 240);
             return (
               <div
                 key={card.id}

@@ -7,11 +7,26 @@ const DEFAULT_SETTINGS = Object.freeze({
   serverUrl: "http://127.0.0.1:8000",
   apiKey: "",
   autoPoll: true,
-  pollIntervalSec: 15,
+  pollIntervalSec: 5,
 });
 
 let pollTimer = null;
 let isSyncing = false;
+let visibilityListenerBound = false;
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  async function next() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, () => next()));
+  return results;
+}
 
 function getContext() {
   if (typeof globalThis.SillyTavern !== "undefined" && typeof globalThis.SillyTavern.getContext === "function") {
@@ -202,12 +217,17 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
 
   let imported = 0;
   let matched = 0;
-  for (const c of targets) {
+  let completed = 0;
+  const total = targets.length;
+  await runWithConcurrency(targets, 4, async (c) => {
     const avatarFile = String(c.avatar);
     const pngResp = await fetch(`/characters/${encodeURIComponent(avatarFile)}`, {
       headers: getStHeaders(),
     });
-    if (!pngResp.ok) continue;
+    if (!pngResp.ok) {
+      completed += 1;
+      return;
+    }
     const blob = await pngResp.blob();
     const tags = extractCharacterTags(c, ctx);
 
@@ -227,7 +247,9 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
     } else {
       imported += 1;
     }
-  }
+    completed += 1;
+    setStatus(`推送进度 ${completed}/${total}...`);
+  });
   appendLog(`推送完成：新入库 ${imported} 张，已去重匹配 ${matched} 张`);
 }
 
@@ -243,24 +265,80 @@ async function ackCommand(commandId, status, remoteId = "", errorMessage = "") {
   });
 }
 
+function clearPollTimer() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function scheduleNextPoll(delayOverrideMs = null) {
+  clearPollTimer();
+  const s = getSettings();
+  if (!s.autoPoll) return;
+  const baseMs = Math.max(3, Number(s.pollIntervalSec) || 5) * 1000;
+  let delayMs = delayOverrideMs !== null ? delayOverrideMs : baseMs;
+  if (typeof document !== "undefined" && document.hidden) {
+    delayMs = Math.max(baseMs, 30000);
+  }
+  pollTimer = setTimeout(() => {
+    void pollAndExecuteCommands();
+  }, delayMs);
+}
+
 async function pollAndExecuteCommands() {
   if (isSyncing) return;
   const s = getSettings();
-  if (!s.serverUrl || !s.apiKey) return;
+  if (!s.serverUrl || !s.apiKey) {
+    scheduleNextPoll();
+    return;
+  }
 
   isSyncing = true;
+  let hadCommands = false;
   try {
     const resp = await vaultFetch("/api/sync/external/commands?target=sillytavern");
     const commands = await resp.json();
     setStatus(`在线 · 最近心跳 ${new Date().toLocaleTimeString()}`);
     if (!Array.isArray(commands) || commands.length === 0) return;
 
-    let needReload = false;
-    for (const cmd of commands) {
-      try {
-        if (cmd.action === "deploy" && cmd.download_png_url) {
+    hadCommands = true;
+    const totalCmds = commands.length;
+
+    // Pre-download deploy PNG blobs concurrently when multiple deploy commands arrive
+    const deployCmds = commands.filter((c) => c.action === "deploy" && c.download_png_url);
+    const prefetchedBlobs = new Map();
+    if (deployCmds.length > 1) {
+      let downloaded = 0;
+      await runWithConcurrency(deployCmds, 3, async (cmd) => {
+        try {
           const dlResp = await vaultFetch(cmd.download_png_url);
           const pngBlob = await dlResp.blob();
+          prefetchedBlobs.set(cmd.id, pngBlob);
+        } catch (err) {
+          prefetchedBlobs.set(cmd.id, err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          downloaded += 1;
+          setStatus(`下载同步资源 ${downloaded}/${deployCmds.length}...`);
+        }
+      });
+    }
+
+    let needReload = false;
+    let processed = 0;
+    for (const cmd of commands) {
+      processed += 1;
+      setStatus(`同步进度 ${processed}/${totalCmds}...`);
+      try {
+        if (cmd.action === "deploy" && cmd.download_png_url) {
+          let pngBlob = prefetchedBlobs.get(cmd.id);
+          if (pngBlob instanceof Error) {
+            throw pngBlob;
+          }
+          if (!pngBlob) {
+            const dlResp = await vaultFetch(cmd.download_png_url);
+            pngBlob = await dlResp.blob();
+          }
           const safeName = `${(cmd.card_name || cmd.card_id || "card").replace(/[\\/:*?"<>|]/g, "_")}.png`;
           const importedAvatar = await importPngToSillyTavern(pngBlob, safeName);
           await ackCommand(cmd.id, "completed", importedAvatar || safeName);
@@ -290,26 +368,32 @@ async function pollAndExecuteCommands() {
     if (needReload) {
       await refreshSillyTavernCharacters();
     }
+    setStatus(`在线 · 同步完成 ${new Date().toLocaleTimeString()}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setStatus(`连接异常: ${msg}`);
   } finally {
     isSyncing = false;
+    scheduleNextPoll(hadCommands ? 1500 : null);
   }
 }
 
 function restartPollingTimer() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+  clearPollTimer();
+  if (typeof document !== "undefined" && !visibilityListenerBound) {
+    visibilityListenerBound = true;
+    document.addEventListener("visibilitychange", () => {
+      const s = getSettings();
+      if (!s.autoPoll) return;
+      if (!document.hidden) {
+        clearPollTimer();
+        void pollAndExecuteCommands();
+      } else {
+        scheduleNextPoll();
+      }
+    });
   }
-  const s = getSettings();
-  if (s.autoPoll) {
-    const intervalMs = Math.max(5, Number(s.pollIntervalSec) || 15) * 1000;
-    pollTimer = setInterval(() => {
-      void pollAndExecuteCommands();
-    }, intervalMs);
-  }
+  scheduleNextPoll();
 }
 
 function mountSettingsUi() {
@@ -343,7 +427,7 @@ function mountSettingsUi() {
           </label>
           <div class="cv-poll-interval">
             <label class="cv-label" style="margin:0;">间隔(秒)</label>
-            <input id="cv_poll_sec" type="number" min="5" max="300" class="text_pole" style="width:72px;" />
+            <input id="cv_poll_sec" type="number" min="3" max="300" class="text_pole" style="width:72px;" />
           </div>
         </div>
         <div class="cv-btn-grid">
@@ -371,10 +455,12 @@ function mountSettingsUi() {
   urlInput.addEventListener("input", () => {
     s.serverUrl = urlInput.value.trim();
     saveSettings();
+    restartPollingTimer();
   });
   keyInput.addEventListener("input", () => {
     s.apiKey = keyInput.value.trim();
     saveSettings();
+    restartPollingTimer();
   });
   autoPollInput.addEventListener("change", () => {
     s.autoPoll = autoPollInput.checked;
@@ -382,7 +468,8 @@ function mountSettingsUi() {
     restartPollingTimer();
   });
   pollSecInput.addEventListener("change", () => {
-    s.pollIntervalSec = Math.max(5, Number(pollSecInput.value) || 15);
+    s.pollIntervalSec = Math.max(3, Number(pollSecInput.value) || 5);
+    pollSecInput.value = String(s.pollIntervalSec);
     saveSettings();
     restartPollingTimer();
   });

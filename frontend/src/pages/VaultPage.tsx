@@ -23,7 +23,7 @@ import {
   UserSquare2,
   X,
 } from "lucide-react";
-import { api, formatBytes, formatDateTime } from "@/api/client";
+import { api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
 import type {
   CardDetail,
   CardSummary,
@@ -65,6 +65,7 @@ interface VaultPosterCardProps {
   card: CardSummary;
   checked: boolean;
   fitMode: ImageFitMode;
+  thumbWidth: 240 | 480;
   onToggleSelect: (id: string) => void;
   onOpenDetail: (id: string) => void;
   onEdit: (id: string) => void;
@@ -76,19 +77,20 @@ const VaultPosterCard = memo(function VaultPosterCard({
   card,
   checked,
   fitMode,
+  thumbWidth,
   onToggleSelect,
   onOpenDetail,
   onEdit,
   onDelete,
   onTagClick,
 }: VaultPosterCardProps) {
-  const imgSrc = card.thumb_url || card.avatar_url;
+  const imgSrc = getThumbUrl(card, thumbWidth);
   const pInfo = platformLabel(card.platform_support);
 
   return (
     <div
       onClick={() => onOpenDetail(card.id)}
-      className={`cv-card-tile cv-card-elevated group relative aspect-[2/3] cursor-pointer overflow-hidden rounded-2xl border bg-slate-900 transition-all duration-200 hover:-translate-y-1 ${
+      className={`cv-card-tile cv-card-elevated group relative aspect-[2/3] cursor-pointer overflow-hidden rounded-2xl border bg-gradient-to-b from-slate-800/85 via-slate-900 to-slate-950 transition-all duration-200 hover:-translate-y-1 ${
         checked
           ? "border-indigo-500 ring-2 ring-indigo-500/80 shadow-lg shadow-indigo-500/20"
           : "border-line hover:border-indigo-400/70"
@@ -96,27 +98,15 @@ const VaultPosterCard = memo(function VaultPosterCard({
     >
       {/* 完整展示角色卡图片 */}
       {imgSrc ? (
-        <>
-          {fitMode === "contain" && (
-            <img
-              src={imgSrc}
-              alt=""
-              aria-hidden="true"
-              loading="lazy"
-              decoding="async"
-              className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-xl"
-            />
-          )}
-          <img
-            src={imgSrc}
-            alt={card.name}
-            loading="lazy"
-            decoding="async"
-            className={`relative z-[1] h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
-              fitMode === "contain" ? "object-contain p-0.5" : "object-cover object-top"
-            }`}
-          />
-        </>
+        <img
+          src={imgSrc}
+          alt={card.name}
+          loading="lazy"
+          decoding="async"
+          className={`relative z-[1] h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
+            fitMode === "contain" ? "object-contain p-0.5" : "object-cover object-top"
+          }`}
+        />
       ) : (
         <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 text-slate-400">
           <UserSquare2 className="h-14 w-14 opacity-60" />
@@ -137,10 +127,10 @@ const VaultPosterCard = memo(function VaultPosterCard({
           onToggleSelect(card.id);
         }}
         title={checked ? "取消选择" : "选择卡片"}
-        className={`absolute left-2.5 top-2.5 z-[4] flex h-7 w-7 items-center justify-center rounded-xl border backdrop-blur-md transition-all ${
+        className={`absolute left-2.5 top-2.5 z-[4] flex h-7 w-7 items-center justify-center rounded-xl border transition-all ${
           checked
             ? "border-indigo-400 bg-indigo-600 text-white shadow-md shadow-indigo-600/40"
-            : "border-white/35 bg-black/45 text-transparent opacity-0 group-hover:opacity-100 hover:border-white/70"
+            : "border-white/35 bg-black/55 text-transparent opacity-0 group-hover:opacity-100 hover:border-white/70"
         }`}
       >
         <Check className="h-4 w-4 stroke-[2.5]" />
@@ -148,7 +138,7 @@ const VaultPosterCard = memo(function VaultPosterCard({
 
       {/* 右上角：平台状态点 + 悬停快捷操作 */}
       <div className="absolute right-2.5 top-2.5 z-[4] flex items-center gap-1">
-        <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/50 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md group-hover:hidden">
+        <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white/90 group-hover:hidden">
           <span>{pInfo.label}</span>
           {card.deployed_targets.includes("sillytavern") && (
             <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title="已部署至酒馆" />
@@ -159,7 +149,7 @@ const VaultPosterCard = memo(function VaultPosterCard({
         </div>
 
         <div
-          className="hidden items-center gap-1 rounded-xl border border-white/20 bg-black/65 p-1 backdrop-blur-md group-hover:flex"
+          className="hidden items-center gap-1 rounded-xl border border-white/20 bg-slate-950/80 p-1 group-hover:flex"
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -196,13 +186,13 @@ const VaultPosterCard = memo(function VaultPosterCard({
 
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {card.rating > 0 && (
-            <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 backdrop-blur-sm">
+            <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
               <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-400" />
               {card.rating.toFixed(1)}
             </span>
           )}
           {card.lorebook_count > 0 && (
-            <span className="inline-flex items-center gap-0.5 rounded-md bg-white/15 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-sm">
+            <span className="inline-flex items-center gap-0.5 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] text-white/90">
               <BookOpen className="h-2.5 w-2.5" />
               {card.lorebook_count}
             </span>
@@ -215,7 +205,7 @@ const VaultPosterCard = memo(function VaultPosterCard({
                 e.stopPropagation();
                 onTagClick(t.name);
               }}
-              className="pointer-events-auto max-w-[88px] truncate rounded-md bg-white/15 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-sm transition-colors hover:bg-indigo-500/60"
+              className="pointer-events-auto max-w-[88px] truncate rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] text-white/90 transition-colors hover:bg-indigo-500/75"
             >
               #{t.name}
             </button>
@@ -824,8 +814,9 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
               card={card}
               checked={selectedIds.has(card.id)}
               fitMode={fitMode}
+              thumbWidth={posterSize === "compact" ? 240 : 480}
               onToggleSelect={toggleCardSelection}
-              onOpenDetail={(id) => void handleOpenDetail(id)}
+              onOpenDetail={handleOpenDetail}
               onEdit={handleEditNav}
               onDelete={handleSingleDelete}
               onTagClick={toggleFilterTag}

@@ -22,6 +22,8 @@ def _configure_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) ->
     cursor.execute("PRAGMA foreign_keys=ON;")
     cursor.execute("PRAGMA synchronous=NORMAL;")
     cursor.execute("PRAGMA busy_timeout=5000;")
+    cursor.execute("PRAGMA cache_size=-32000;")
+    cursor.execute("PRAGMA temp_store=MEMORY;")
     cursor.close()
 
 

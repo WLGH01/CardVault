@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   DndContext,
@@ -38,7 +38,7 @@ import {
   UserSquare2,
   X,
 } from "lucide-react";
-import { api, formatDateTime } from "@/api/client";
+import { api, formatDateTime, getThumbUrl } from "@/api/client";
 import type {
   CardSummary,
   SyncDeployedCard,
@@ -56,9 +56,12 @@ import { useDebounce } from "@/hooks/useDebounce";
 type DragSource = "vault" | SyncTargetType;
 type TileSize = "large" | "standard";
 
-interface DragPayload {
+interface DragItemData {
   source: DragSource;
   card: CardSummary;
+}
+
+interface DragPayload extends DragItemData {
   cardIds: string[];
 }
 
@@ -71,10 +74,11 @@ interface SyncPosterTileProps {
   dragId: string;
   source: DragSource;
   card: CardSummary;
-  batchIds: string[];
   checked: boolean;
+  thumbWidth: 240 | 480;
   syncState?: "synced" | "pending";
   onToggleSelect: (id: string) => void;
+  onQuickDeploy?: (id: string) => void;
   onQuickRemove?: (id: string) => void;
   onOpenEditor: (id: string) => void;
 }
@@ -83,10 +87,11 @@ const SyncPosterTile = memo(function SyncPosterTile({
   dragId,
   source,
   card,
-  batchIds,
   checked,
+  thumbWidth,
   syncState,
   onToggleSelect,
+  onQuickDeploy,
   onQuickRemove,
   onOpenEditor,
 }: SyncPosterTileProps) {
@@ -95,11 +100,10 @@ const SyncPosterTile = memo(function SyncPosterTile({
     data: {
       source,
       card,
-      cardIds: checked && batchIds.length > 0 ? batchIds : [card.id],
-    } satisfies DragPayload,
+    } satisfies DragItemData,
   });
 
-  const imgSrc = card.thumb_url || card.avatar_url;
+  const imgSrc = getThumbUrl(card, thumbWidth);
   const isVault = source === "vault";
 
   return (
@@ -113,7 +117,7 @@ const SyncPosterTile = memo(function SyncPosterTile({
           ? "点击选中/取消；按住拖拽至右侧移入客户端"
           : "点击选中/取消；按住拖回左侧卡池或底部移除区"
       }
-      className={`cv-card-tile group relative aspect-[2/3] cursor-grab select-none overflow-hidden rounded-2xl border bg-slate-900 transition-all duration-150 active:cursor-grabbing ${
+      className={`cv-card-tile group relative aspect-[2/3] cursor-grab select-none overflow-hidden rounded-2xl border bg-gradient-to-b from-slate-800/85 via-slate-900 to-slate-950 transition-all duration-150 active:cursor-grabbing ${
         isDragging
           ? "scale-95 opacity-35 ring-2 ring-indigo-500"
           : checked
@@ -124,24 +128,14 @@ const SyncPosterTile = memo(function SyncPosterTile({
       }`}
     >
       {imgSrc ? (
-        <>
-          <img
-            src={imgSrc}
-            alt=""
-            aria-hidden="true"
-            loading="lazy"
-            decoding="async"
-            className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-xl"
-          />
-          <img
-            src={imgSrc}
-            alt={card.name}
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            className="pointer-events-none relative z-[1] h-full w-full object-contain p-0.5 transition-transform duration-200 group-hover:scale-[1.03]"
-          />
-        </>
+        <img
+          src={imgSrc}
+          alt={card.name}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          className="pointer-events-none relative z-[1] h-full w-full object-contain p-0.5 transition-transform duration-200 group-hover:scale-[1.03]"
+        />
       ) : (
         <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-slate-400">
           <UserSquare2 className="h-10 w-10 opacity-60" />
@@ -151,12 +145,12 @@ const SyncPosterTile = memo(function SyncPosterTile({
 
       {/* 左上角超大直观勾选徽章 */}
       <div
-        className={`absolute left-2.5 top-2.5 z-[4] flex h-7 w-7 items-center justify-center rounded-xl border backdrop-blur-md transition-all ${
+        className={`absolute left-2.5 top-2.5 z-[4] flex h-7 w-7 items-center justify-center rounded-xl border transition-all ${
           checked
             ? isVault
               ? "border-indigo-400 bg-indigo-600 text-white shadow-md shadow-indigo-600/40"
               : "border-rose-400 bg-rose-600 text-white shadow-md shadow-rose-600/40"
-            : "border-white/40 bg-black/45 text-transparent group-hover:border-white/80"
+            : "border-white/40 bg-black/55 text-transparent group-hover:border-white/80"
         }`}
       >
         <Check className="h-4 w-4 stroke-[2.75]" />
@@ -179,21 +173,31 @@ const SyncPosterTile = memo(function SyncPosterTile({
           </div>
         ) : (
           <span
-            className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-md group-hover:hidden ${
+            className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
               syncState === "synced"
-                ? "bg-emerald-500/85 text-white"
+                ? "bg-emerald-500/90 text-white"
                 : "bg-amber-500/90 text-slate-950"
-            }`}
+            } group-hover:hidden`}
           >
             {syncState === "synced" ? "已同步" : "待同步"}
           </span>
         )}
 
         <div
-          className="hidden items-center gap-1 rounded-xl border border-white/20 bg-black/65 p-1 backdrop-blur-md group-hover:flex"
+          className="hidden items-center gap-1 rounded-xl border border-white/20 bg-slate-950/80 p-1 group-hover:flex"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
+          {onQuickDeploy && (
+            <button
+              type="button"
+              onClick={() => onQuickDeploy(card.id)}
+              className="rounded-lg p-1 text-white/90 hover:bg-indigo-500/40 hover:text-indigo-200"
+              title="一键推送到当前客户端"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onOpenEditor(card.id)}
@@ -374,6 +378,7 @@ export function SyncCenterPage() {
   // Active right-column client tab ("sillytavern" | "rphub")
   const [activeTarget, setActiveTarget] = useState<SyncTargetType>("sillytavern");
   const [slideDir, setSlideDir] = useState<1 | -1>(1);
+  const [deployedVisibleCount, setDeployedVisibleCount] = useState(60);
 
   // Fullscreen & card size
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -424,6 +429,17 @@ export function SyncCenterPage() {
     text: string;
   } | null>(null);
 
+  const vaultScrollRef = useRef<HTMLDivElement | null>(null);
+  const vaultSentinelRef = useRef<HTMLDivElement | null>(null);
+  const deployedScrollRef = useRef<HTMLDivElement | null>(null);
+  const deployedSentinelRef = useRef<HTMLDivElement | null>(null);
+  const overviewRef = useRef<SyncOverviewResponse | null>(null);
+  const vaultCardsRef = useRef<CardSummary[]>([]);
+  const inFlightMutationsRef = useRef(0);
+
+  overviewRef.current = overview;
+  vaultCardsRef.current = vaultCards;
+
   const { notify } = useToast();
   const navigate = useNavigate();
 
@@ -431,11 +447,15 @@ export function SyncCenterPage() {
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
   );
 
-  const switchTarget = (next: SyncTargetType) => {
-    if (next === activeTarget) return;
-    setSlideDir(next === "rphub" ? 1 : -1);
-    setActiveTarget(next);
-  };
+  const switchTarget = useCallback(
+    (next: SyncTargetType) => {
+      if (next === activeTarget) return;
+      setSlideDir(next === "rphub" ? 1 : -1);
+      setActiveTarget(next);
+      setDeployedVisibleCount(60);
+    },
+    [activeTarget],
+  );
 
   const updateTileSize = (next: TileSize) => {
     setTileSize(next);
@@ -457,45 +477,83 @@ export function SyncCenterPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [isFullscreen, removeModal, configModalTarget]);
 
-  const loadAll = useCallback(async (options?: { silent?: boolean }) => {
-    const silent = options?.silent ?? false;
-    if (!silent) {
-      setLoading(true);
-    }
+  const refreshOverview = useCallback(async () => {
     try {
-      const [ov, vc] = await Promise.all([
-        api.getSyncOverview(),
-        api.listCards({
+      const ov = await api.getSyncOverview();
+      setOverview(ov);
+    } catch {
+      // silent background refresh error
+    }
+  }, []);
+
+  const loadVaultCards = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false;
+      try {
+        const vc = await api.listCards({
           q: debouncedQ,
           platform_support: platform,
           deployed_to: onlyUndeployed ? "none" : "all",
           page: 1,
           page_size: 60,
-        }),
-      ]);
-      setOverview(ov);
-      setVaultCards(vc.items);
-      setVaultTotal(vc.total);
-      setVaultPage(1);
-      if (!silent) {
-        setSelectedVault(new Set());
-        setSelectedST(new Set());
-        setSelectedRP(new Set());
+        });
+        setVaultCards(vc.items);
+        setVaultTotal(vc.total);
+        setVaultPage(1);
+        if (!silent) {
+          setSelectedVault(new Set());
+        }
+      } catch (err) {
+        if (!silent) {
+          notify(err instanceof Error ? err.message : "加载仓库卡池失败", "error");
+        }
       }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "加载同步中心失败", "error");
-    } finally {
+    },
+    [debouncedQ, platform, onlyUndeployed, notify],
+  );
+
+  const loadAll = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false;
       if (!silent) {
-        setLoading(false);
+        setLoading(true);
       }
-    }
-  }, [debouncedQ, platform, onlyUndeployed, notify]);
+      try {
+        const [ov, vc] = await Promise.all([
+          api.getSyncOverview(),
+          api.listCards({
+            q: debouncedQ,
+            platform_support: platform,
+            deployed_to: onlyUndeployed ? "none" : "all",
+            page: 1,
+            page_size: 60,
+          }),
+        ]);
+        setOverview(ov);
+        setVaultCards(vc.items);
+        setVaultTotal(vc.total);
+        setVaultPage(1);
+        if (!silent) {
+          setSelectedVault(new Set());
+          setSelectedST(new Set());
+          setSelectedRP(new Set());
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "加载同步中心失败", "error");
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [debouncedQ, platform, onlyUndeployed, notify],
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  const loadMoreVault = async () => {
+  const loadMoreVault = useCallback(async () => {
     if (loadingMore || vaultCards.length >= vaultTotal) return;
     setLoadingMore(true);
     try {
@@ -519,37 +577,139 @@ export function SyncCenterPage() {
     } finally {
       setLoadingMore(false);
     }
-  };
+  }, [loadingMore, vaultCards.length, vaultTotal, vaultPage, debouncedQ, platform, onlyUndeployed, notify]);
 
   const targetByType = (t: SyncTargetType): SyncTargetConfig | undefined =>
     overview?.targets.find((item) => item.type === t);
 
-  const handleDeploy = async (targetType: SyncTargetType, cardIds: string[]) => {
-    if (cardIds.length === 0) return;
-    try {
-      const res = await api.deployCards(targetType, cardIds);
-      if (res.deployed_count > 0) {
-        const label = targetType === "sillytavern" ? "SillyTavern 队列" : "RP-Hub";
-        notify(
-          `已向 ${label} 推送 ${res.deployed_count} 张角色卡${
-            res.failed_count > 0 ? `，失败 ${res.failed_count} 张` : ""
-          }`,
-        );
-      } else {
-        notify(res.results[0]?.error || "推送失败", "error");
+  const handleDeploy = useCallback(
+    async (targetType: SyncTargetType, cardIds: string[]) => {
+      if (cardIds.length === 0) return;
+      const idSet = new Set(cardIds);
+      const currentOverview = overviewRef.current;
+      const currentVaultCards = vaultCardsRef.current;
+
+      // Build lookup across Vault + deployed lists so ST <-> RP-Hub cross-drag also updates optimistically
+      const cardsMap = new Map<string, CardSummary>();
+      for (const c of currentVaultCards) {
+        cardsMap.set(c.id, c);
       }
-      await loadAll({ silent: true });
+      if (currentOverview) {
+        for (const item of currentOverview.sillytavern_cards) {
+          if (!cardsMap.has(item.card_id)) cardsMap.set(item.card_id, item.card);
+        }
+        for (const item of currentOverview.rphub_cards) {
+          if (!cardsMap.has(item.card_id)) cardsMap.set(item.card_id, item.card);
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const listKey = targetType === "sillytavern" ? "sillytavern_cards" : "rphub_cards";
+      inFlightMutationsRef.current += 1;
+
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const existingList = prev[listKey];
+        const existingCardIds = new Set(existingList.map((item) => item.card_id));
+        const optimisticItems: SyncDeployedCard[] = [];
+        for (const cid of cardIds) {
+          if (existingCardIds.has(cid)) continue;
+          const cardObj = cardsMap.get(cid);
+          if (!cardObj) continue;
+          const nextTargets = cardObj.deployed_targets.includes(targetType)
+            ? cardObj.deployed_targets
+            : [...cardObj.deployed_targets, targetType];
+          optimisticItems.push({
+            mapping_id: `optimistic:${targetType}:${cid}`,
+            card_id: cid,
+            remote_id: targetType === "sillytavern" ? `pending:${cid}` : cid,
+            sync_state: targetType === "sillytavern" ? "pending" : "synced",
+            synced_at: nowIso,
+            card: { ...cardObj, deployed_targets: nextTargets },
+          });
+        }
+        const nextList = [...optimisticItems, ...existingList];
+        return {
+          ...prev,
+          [listKey]: nextList,
+          targets: prev.targets.map((t) =>
+            t.type === targetType
+              ? {
+                  ...t,
+                  deployed_count: nextList.length,
+                  pending_commands:
+                    targetType === "sillytavern"
+                      ? t.pending_commands + optimisticItems.length
+                      : t.pending_commands,
+                }
+              : t,
+          ),
+        };
+      });
+
+      if (onlyUndeployed) {
+        const removedFromVaultCount = currentVaultCards.filter((c) => idSet.has(c.id)).length;
+        setVaultCards((prev) => prev.filter((c) => !idSet.has(c.id)));
+        if (removedFromVaultCount > 0) {
+          setVaultTotal((prev) => Math.max(0, prev - removedFromVaultCount));
+        }
+      } else {
+        setVaultCards((prev) =>
+          prev.map((c) => {
+            if (!idSet.has(c.id)) return c;
+            if (c.deployed_targets.includes(targetType)) return c;
+            return { ...c, deployed_targets: [...c.deployed_targets, targetType] };
+          }),
+        );
+      }
       setSelectedVault(new Set());
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "推送失败", "error");
-    }
-  };
+
+      try {
+        const res = await api.deployCards(targetType, cardIds);
+        if (res.deployed_count > 0) {
+          const label = targetType === "sillytavern" ? "SillyTavern 队列" : "RP-Hub";
+          notify(
+            `已向 ${label} 推送 ${res.deployed_count} 张角色卡${
+              res.failed_count > 0 ? `，失败 ${res.failed_count} 张` : ""
+            }`,
+          );
+        } else {
+          notify(res.results[0]?.error || "推送失败", "error");
+        }
+        await refreshOverview();
+        if (res.failed_count > 0) {
+          await loadVaultCards({ silent: true });
+        }
+      } catch (err) {
+        await Promise.all([refreshOverview(), loadVaultCards({ silent: true })]);
+        notify(err instanceof Error ? err.message : "推送失败", "error");
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+    },
+    [onlyUndeployed, notify, refreshOverview, loadVaultCards],
+  );
 
   const handleDragStart = (event: DragStartEvent) => {
-    const payload = event.active.data.current as DragPayload | undefined;
-    if (payload) {
-      setActiveDrag(payload);
+    const data = event.active.data.current as DragItemData | undefined;
+    if (!data) return;
+    let cardIds = [data.card.id];
+    if (data.source === "vault" && selectedVault.has(data.card.id) && selectedVault.size > 0) {
+      cardIds = Array.from(selectedVault);
+    } else if (
+      data.source === "sillytavern" &&
+      selectedST.has(data.card.id) &&
+      selectedST.size > 0
+    ) {
+      cardIds = Array.from(selectedST);
+    } else if (
+      data.source === "rphub" &&
+      selectedRP.has(data.card.id) &&
+      selectedRP.size > 0
+    ) {
+      cardIds = Array.from(selectedRP);
     }
+    setActiveDrag({ ...data, cardIds });
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -583,26 +743,63 @@ export function SyncCenterPage() {
 
   const handleConfirmRemove = async () => {
     if (!removeModal) return;
+    const { target, cardIds } = removeModal;
+    const trashFlag = alsoTrash;
+    const idSet = new Set(cardIds);
+    const listKey = target === "sillytavern" ? "sillytavern_cards" : "rphub_cards";
+    const removedFromVaultCount = trashFlag
+      ? vaultCardsRef.current.filter((c) => idSet.has(c.id)).length
+      : 0;
+
+    inFlightMutationsRef.current += 1;
     setRemoving(true);
-    try {
-      const res = await api.removeDeployedCards(
-        removeModal.target,
-        removeModal.cardIds,
-        alsoTrash,
+    // Optimistically remove from overview & vault badges
+    setOverview((prev) => {
+      if (!prev) return prev;
+      const nextList = prev[listKey].filter((item) => !idSet.has(item.card_id));
+      return {
+        ...prev,
+        [listKey]: nextList,
+        targets: prev.targets.map((t) =>
+          t.type === target ? { ...t, deployed_count: nextList.length } : t,
+        ),
+      };
+    });
+    if (trashFlag) {
+      setVaultCards((prev) => prev.filter((c) => !idSet.has(c.id)));
+      if (removedFromVaultCount > 0) {
+        setVaultTotal((prev) => Math.max(0, prev - removedFromVaultCount));
+      }
+    } else {
+      setVaultCards((prev) =>
+        prev.map((c) =>
+          idSet.has(c.id)
+            ? { ...c, deployed_targets: c.deployed_targets.filter((t) => t !== target) }
+            : c,
+        ),
       );
+    }
+    setRemoveModal(null);
+    setAlsoTrash(false);
+    setSelectedST(new Set());
+    setSelectedRP(new Set());
+
+    try {
+      const res = await api.removeDeployedCards(target, cardIds, trashFlag);
       notify(
         `已从客户端移除 ${res.removed_count} 张卡片${
           res.trashed_count > 0 ? `，并移入仓库回收站 ${res.trashed_count} 张` : ""
         }`,
       );
-      setRemoveModal(null);
-      setAlsoTrash(false);
-      await loadAll({ silent: true });
-      setSelectedST(new Set());
-      setSelectedRP(new Set());
+      await refreshOverview();
+      if (onlyUndeployed && !trashFlag) {
+        await loadVaultCards({ silent: true });
+      }
     } catch (err) {
+      await Promise.all([refreshOverview(), loadVaultCards({ silent: true })]);
       notify(err instanceof Error ? err.message : "移除失败", "error");
     } finally {
+      inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       setRemoving(false);
     }
   };
@@ -735,12 +932,131 @@ export function SyncCenterPage() {
   const stAllCards = overview?.sillytavern_cards ?? [];
   const rpAllCards = overview?.rphub_cards ?? [];
 
+  const hasPendingSync = useMemo(() => {
+    const anyTargetPending = (overview?.targets ?? []).some((t) => t.pending_commands > 0);
+    const anyCardPending =
+      stAllCards.some((c) => c.sync_state === "pending") ||
+      rpAllCards.some((c) => c.sync_state === "pending");
+    return anyTargetPending || anyCardPending;
+  }, [overview?.targets, stAllCards, rpAllCards]);
+
+  // Adaptive live background polling for overview state
+  useEffect(() => {
+    let timerId: number | null = null;
+    let disposed = false;
+
+    const schedule = () => {
+      if (disposed) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (document.visibilityState !== "visible" || activeDrag !== null) return;
+      const delay = hasPendingSync ? 3000 : 15000;
+      timerId = window.setTimeout(async () => {
+        if (
+          !disposed &&
+          document.visibilityState === "visible" &&
+          activeDrag === null &&
+          inFlightMutationsRef.current === 0
+        ) {
+          await refreshOverview();
+        }
+        schedule();
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        if (inFlightMutationsRef.current === 0) {
+          void refreshOverview();
+        }
+        schedule();
+      } else if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      disposed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [hasPendingSync, activeDrag, refreshOverview]);
+
   const filteredDeployed: SyncDeployedCard[] = useMemo(() => {
     const list = activeTarget === "sillytavern" ? stAllCards : rpAllCards;
     const needle = deployedFilter.trim().toLowerCase();
     if (!needle) return list;
     return list.filter((item) => item.card.name.toLowerCase().includes(needle));
   }, [activeTarget, stAllCards, rpAllCards, deployedFilter]);
+
+  const visibleDeployed = useMemo(
+    () => filteredDeployed.slice(0, deployedVisibleCount),
+    [filteredDeployed, deployedVisibleCount],
+  );
+
+  // Infinite scroll for left Vault column
+  useEffect(() => {
+    const root = vaultScrollRef.current;
+    const sentinel = vaultSentinelRef.current;
+    if (!root || !sentinel || vaultCards.length >= vaultTotal) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void loadMoreVault();
+        }
+      },
+      { root, rootMargin: "220px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [vaultCards.length, vaultTotal, loadMoreVault]);
+
+  // Incremental rendering for right Deployed column
+  useEffect(() => {
+    const root = deployedScrollRef.current;
+    const sentinel = deployedSentinelRef.current;
+    if (!root || !sentinel || visibleDeployed.length >= filteredDeployed.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setDeployedVisibleCount((prev) => Math.min(filteredDeployed.length, prev + 60));
+        }
+      },
+      { root, rootMargin: "220px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleDeployed.length, filteredDeployed.length]);
+
+  const handleToggleVault = useCallback(
+    (id: string) => toggleInSet(setSelectedVault, id),
+    [toggleInSet],
+  );
+  const handleToggleDeployed = useCallback(
+    (id: string) => {
+      if (activeTarget === "sillytavern") {
+        toggleInSet(setSelectedST, id);
+      } else {
+        toggleInSet(setSelectedRP, id);
+      }
+    },
+    [activeTarget, toggleInSet],
+  );
+  const handleQuickDeploy = useCallback(
+    (id: string) => {
+      void handleDeploy(activeTarget, [id]);
+    },
+    [activeTarget, handleDeploy],
+  );
+  const handleQuickRemove = useCallback(
+    (id: string) => {
+      setAlsoTrash(false);
+      setRemoveModal({ target: activeTarget, cardIds: [id] });
+    },
+    [activeTarget],
+  );
 
   const activeSelectedSet = activeTarget === "sillytavern" ? selectedST : selectedRP;
   const setActiveSelectedSet = activeTarget === "sillytavern" ? setSelectedST : setSelectedRP;
@@ -976,7 +1292,7 @@ export function SyncCenterPage() {
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3.5">
+            <div ref={vaultScrollRef} className="flex-1 overflow-y-auto p-3.5">
               {loading ? (
                 <PosterGridSkeleton count={8} className={POSTER_GRID[tileSize]} />
               ) : vaultCards.length === 0 ? (
@@ -992,15 +1308,16 @@ export function SyncCenterPage() {
                         dragId={`vault:${card.id}`}
                         source="vault"
                         card={card}
-                        batchIds={selectedVaultArray}
                         checked={selectedVault.has(card.id)}
-                        onToggleSelect={(id) => toggleInSet(setSelectedVault, id)}
+                        thumbWidth={tileSize === "standard" ? 240 : 480}
+                        onToggleSelect={handleToggleVault}
+                        onQuickDeploy={handleQuickDeploy}
                         onOpenEditor={openEditor}
                       />
                     ))}
                   </div>
                   {vaultCards.length < vaultTotal && (
-                    <div className="flex justify-center pt-1">
+                    <div ref={vaultSentinelRef} className="flex justify-center pt-1">
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1056,7 +1373,13 @@ export function SyncCenterPage() {
                     最后同步: {formatDateTime(activeCfg?.last_sync_at ?? null)}
                   </span>
                   {activeCfg && activeCfg.pending_commands > 0 && (
-                    <Badge tone="amber">队列待处理 {activeCfg.pending_commands}</Badge>
+                    <>
+                      <Badge tone="amber">队列待处理 {activeCfg.pending_commands}</Badge>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        自动同步中
+                      </span>
+                    </>
                   )}
                 </div>
 
@@ -1138,14 +1461,20 @@ export function SyncCenterPage() {
                   <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
                   <input
                     value={deployedFilter}
-                    onChange={(e) => setDeployedFilter(e.target.value)}
+                    onChange={(e) => {
+                      setDeployedFilter(e.target.value);
+                      setDeployedVisibleCount(60);
+                    }}
                     placeholder={`筛选 ${activeTarget === "sillytavern" ? "SillyTavern" : "RP-Hub"} 已部署卡片...`}
                     className="w-full rounded-xl border border-line bg-inset/85 py-2 pl-8 pr-7 text-xs text-ink placeholder:text-ink-faint focus:border-indigo-500 focus:outline-none"
                   />
                   {deployedFilter && (
                     <button
                       type="button"
-                      onClick={() => setDeployedFilter("")}
+                      onClick={() => {
+                        setDeployedFilter("");
+                        setDeployedVisibleCount(60);
+                      }}
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1197,46 +1526,57 @@ export function SyncCenterPage() {
               )}
             </div>
 
-            <div className="relative flex-1 overflow-y-auto overflow-x-hidden p-3.5">
+            <div ref={deployedScrollRef} className="relative flex-1 overflow-y-auto overflow-x-hidden p-3.5">
               {loading ? (
                 <PosterGridSkeleton count={8} className={POSTER_GRID[tileSize]} />
               ) : (
-                <AnimatePresence mode="wait" initial={false}>
-                  <motion.div
-                    key={activeTarget}
-                    initial={{ opacity: 0, x: slideDir * 28 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: slideDir * -28 }}
-                    transition={{ duration: 0.2, ease: "easeOut" }}
-                    className="h-full"
-                  >
-                    {filteredDeployed.length === 0 ? (
-                      <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line-strong p-6 text-center text-xs text-ink-muted">
-                        从左侧仓库拖入角色卡到此处，或点选后点击推送按钮
-                      </div>
-                    ) : (
+                <motion.div
+                  key={activeTarget}
+                  initial={{ opacity: 0.4, x: slideDir * 16 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.12, ease: "easeOut" }}
+                  className="h-full"
+                >
+                  {filteredDeployed.length === 0 ? (
+                    <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line-strong p-6 text-center text-xs text-ink-muted">
+                      从左侧仓库拖入角色卡到此处，或点选后点击推送按钮
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
                       <div className={POSTER_GRID[tileSize]}>
-                        {filteredDeployed.map((item) => (
+                        {visibleDeployed.map((item) => (
                           <SyncPosterTile
                             key={item.mapping_id}
                             dragId={`${activeTarget}:${item.card_id}`}
                             source={activeTarget}
                             card={item.card}
-                            batchIds={activeSelectedArray}
                             checked={activeSelectedSet.has(item.card_id)}
+                            thumbWidth={tileSize === "standard" ? 240 : 480}
                             syncState={item.sync_state}
-                            onToggleSelect={(id) => toggleInSet(setActiveSelectedSet, id)}
-                            onQuickRemove={(id) => {
-                              setAlsoTrash(false);
-                              setRemoveModal({ target: activeTarget, cardIds: [id] });
-                            }}
+                            onToggleSelect={handleToggleDeployed}
+                            onQuickRemove={handleQuickRemove}
                             onOpenEditor={openEditor}
                           />
                         ))}
                       </div>
-                    )}
-                  </motion.div>
-                </AnimatePresence>
+                      {visibleDeployed.length < filteredDeployed.length && (
+                        <div ref={deployedSentinelRef} className="flex justify-center pt-1">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() =>
+                              setDeployedVisibleCount((prev) =>
+                                Math.min(filteredDeployed.length, prev + 60),
+                              )
+                            }
+                          >
+                            显示更多 ({visibleDeployed.length} / {filteredDeployed.length})
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </motion.div>
               )}
             </div>
           </DroppableZone>

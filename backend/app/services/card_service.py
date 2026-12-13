@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 import uuid
 from datetime import datetime, timezone
 from io import BytesIO
@@ -57,6 +58,19 @@ def _extract_card_counts(card_data: dict[str, Any]) -> tuple[int, int, int]:
 
 
 _THUMB_WIDTH_BUCKETS = (240, 480, 720)
+_THUMB_LOCKS_GUARD = threading.Lock()
+_THUMB_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thumb_lock(key: str) -> threading.Lock:
+    with _THUMB_LOCKS_GUARD:
+        lock = _THUMB_LOCKS.get(key)
+        if lock is None:
+            if len(_THUMB_LOCKS) > 4096:
+                _THUMB_LOCKS.clear()
+            lock = threading.Lock()
+            _THUMB_LOCKS[key] = lock
+        return lock
 
 
 def _normalize_thumb_width(width: int) -> int:
@@ -188,6 +202,7 @@ def import_card_file(
         settings.avatars_dir.mkdir(parents=True, exist_ok=True)
         avatar_rel = f"avatars/{card_id}.png"
         (settings.data_dir / avatar_rel).write_bytes(raw_bytes)
+        _prewarm_avatar_thumb(settings, avatar_rel)
 
     now = _utcnow()
     card = Card(
@@ -617,6 +632,8 @@ def replace_card_avatar(
             if old_full.exists() and old_full.is_file():
                 old_full.unlink(missing_ok=True)
 
+    _prewarm_avatar_thumb(settings, new_rel)
+
     db.commit()
     loaded = _load_card_with_relations(db, card_id)
     assert loaded is not None
@@ -740,6 +757,78 @@ def get_avatar_path(db: Session, settings: Settings, card_id: str) -> Path | Non
     return full_path
 
 
+def _generate_thumb_for_file(
+    settings: Settings,
+    orig_path: Path,
+    width: int = 480,
+) -> tuple[Path, str]:
+    """Generate or return a disk-cached WebP (or fallback JPEG) thumbnail preserving full aspect ratio."""
+    bucket_w = _normalize_thumb_width(width)
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+    orig_mtime = orig_path.stat().st_mtime
+
+    webp_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.webp"
+    jpg_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.jpg"
+
+    def _find_cached() -> tuple[Path, str] | None:
+        for candidate, media_type in ((webp_path, "image/webp"), (jpg_path, "image/jpeg")):
+            if candidate.exists() and candidate.is_file():
+                try:
+                    if candidate.stat().st_mtime >= orig_mtime:
+                        return candidate, media_type
+                except OSError:
+                    pass
+        return None
+
+    cached = _find_cached()
+    if cached is not None:
+        return cached
+
+    lock = _get_thumb_lock(f"{orig_path.stem}:w{bucket_w}")
+    with lock:
+        cached = _find_cached()
+        if cached is not None:
+            return cached
+
+        try:
+            with Image.open(orig_path) as raw_img:
+                img = ImageOps.exif_transpose(raw_img)
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                img.thumbnail((bucket_w, bucket_w * 2), Image.Resampling.LANCZOS)
+
+                tmp_webp = webp_path.with_name(f"{webp_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
+                try:
+                    img.save(tmp_webp, format="WEBP", quality=80, method=2)
+                    tmp_webp.replace(webp_path)
+                    return webp_path, "image/webp"
+                except Exception:
+                    tmp_webp.unlink(missing_ok=True)
+                    rgb_img = img.convert("RGB")
+                    tmp_jpg = jpg_path.with_name(f"{jpg_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
+                    try:
+                        rgb_img.save(tmp_jpg, format="JPEG", quality=82, optimize=True)
+                        tmp_jpg.replace(jpg_path)
+                        return jpg_path, "image/jpeg"
+                    except Exception:
+                        tmp_jpg.unlink(missing_ok=True)
+                        return orig_path, "image/png"
+        except Exception:
+            return orig_path, "image/png"
+
+
+def _prewarm_avatar_thumb(settings: Settings, rel_path: str | None) -> None:
+    if not rel_path:
+        return
+    orig_path = settings.data_dir / rel_path
+    if not orig_path.is_file():
+        return
+    try:
+        _generate_thumb_for_file(settings, orig_path, width=480)
+    except Exception:
+        pass
+
+
 def get_or_create_avatar_thumb(
     db: Session,
     settings: Settings,
@@ -750,44 +839,4 @@ def get_or_create_avatar_thumb(
     orig_path = get_avatar_path(db, settings, card_id)
     if orig_path is None:
         return None
-
-    bucket_w = _normalize_thumb_width(width)
-    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
-    orig_mtime = orig_path.stat().st_mtime
-
-    webp_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.webp"
-    jpg_path = settings.thumbs_dir / f"{orig_path.stem}_w{bucket_w}.jpg"
-
-    for candidate, media_type in ((webp_path, "image/webp"), (jpg_path, "image/jpeg")):
-        if candidate.exists() and candidate.is_file():
-            try:
-                if candidate.stat().st_mtime >= orig_mtime:
-                    return candidate, media_type
-            except OSError:
-                pass
-
-    try:
-        with Image.open(orig_path) as raw_img:
-            img = ImageOps.exif_transpose(raw_img)
-            if img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-            img.thumbnail((bucket_w, bucket_w * 2), Image.Resampling.LANCZOS)
-
-            tmp_webp = webp_path.with_name(f"{webp_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
-            try:
-                img.save(tmp_webp, format="WEBP", quality=82, method=4)
-                tmp_webp.replace(webp_path)
-                return webp_path, "image/webp"
-            except Exception:
-                tmp_webp.unlink(missing_ok=True)
-                rgb_img = img.convert("RGB")
-                tmp_jpg = jpg_path.with_name(f"{jpg_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
-                try:
-                    rgb_img.save(tmp_jpg, format="JPEG", quality=84, optimize=True)
-                    tmp_jpg.replace(jpg_path)
-                    return jpg_path, "image/jpeg"
-                except Exception:
-                    tmp_jpg.unlink(missing_ok=True)
-                    return orig_path, "image/png"
-    except Exception:
-        return orig_path, "image/png"
+    return _generate_thumb_for_file(settings, orig_path, width=width)

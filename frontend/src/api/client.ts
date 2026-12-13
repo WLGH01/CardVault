@@ -84,6 +84,20 @@ export function formatDateTime(iso: string | null): string {
   });
 }
 
+export function getThumbUrl(
+  card: { thumb_url?: string | null; avatar_url?: string | null },
+  width: 240 | 480 | 720 = 480,
+): string | null {
+  if (card.thumb_url) {
+    if (/[?&]w=\d+/.test(card.thumb_url)) {
+      return card.thumb_url.replace(/([?&]w=)\d+/, `$1${width}`);
+    }
+    const sep = card.thumb_url.includes("?") ? "&" : "?";
+    return `${card.thumb_url}${sep}w=${width}`;
+  }
+  return card.avatar_url ?? null;
+}
+
 export const api = {
   getDashboardStats: () => request<DashboardStats>("/api/dashboard/stats"),
 

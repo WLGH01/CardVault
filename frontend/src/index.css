@@ -105,5 +105,6 @@
   .cv-card-tile {
     content-visibility: auto;
     contain-intrinsic-size: 220px 330px;
+    contain: layout style paint;
   }
 }

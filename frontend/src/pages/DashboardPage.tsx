@@ -20,7 +20,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, formatBytes, formatDateTime } from "@/api/client";
+import { api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
 import type { DashboardStats } from "@/types";
 import { Badge, platformLabel } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -280,7 +280,7 @@ export function DashboardPage() {
           <div className="divide-y divide-line">
             {stats.recent_cards.map((card) => {
               const pInfo = platformLabel(card.platform_support);
-              const imgSrc = card.thumb_url || card.avatar_url;
+              const imgSrc = getThumbUrl(card, 240);
               return (
                 <div
                   key={card.id}

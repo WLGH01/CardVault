@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import json
 import secrets
 import uuid
@@ -330,6 +331,32 @@ def _find_existing_card_by_hashes(
     content_hash: str | None = None,
     body_hash: str | None = None,
 ) -> Card | None:
+    if file_md5:
+        hit = (
+            db.execute(
+                select(Card)
+                .where(Card.is_deleted.is_(False), Card.file_md5 == file_md5)
+                .order_by(Card.avatar_path.is_(None), Card.created_at.asc())
+            )
+            .scalars()
+            .first()
+        )
+        if hit is not None:
+            return hit
+
+    if content_hash:
+        hit = (
+            db.execute(
+                select(Card)
+                .where(Card.is_deleted.is_(False), Card.content_hash == content_hash)
+                .order_by(Card.avatar_path.is_(None), Card.created_at.asc())
+            )
+            .scalars()
+            .first()
+        )
+        if hit is not None:
+            return hit
+
     index = _build_sync_hash_index(db, settings)
     return index.find_match(
         file_md5=file_md5,
@@ -491,28 +518,32 @@ def deploy_cards_to_target(
     client_ctx = http_client if http_client is not None else httpx.Client(timeout=20.0)
     should_close = http_client is None
     try:
-        for cid in card_ids:
-            card = (
+        if use_direct_http and len(card_ids) > 1:
+            unique_ids = list(dict.fromkeys(card_ids))
+            loaded_cards = (
                 db.execute(
                     select(Card)
                     .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
-                    .where(Card.id == cid, Card.is_deleted.is_(False))
+                    .where(Card.id.in_(unique_ids), Card.is_deleted.is_(False))
                 )
-                .scalar_one_or_none()
+                .scalars()
+                .all()
             )
-            if card is None:
-                failed_count += 1
-                results.append(
-                    SyncDeployItemResult(
+            cards_by_id = {c.id: c for c in loaded_cards}
+
+            prepared: list[tuple[int, str, str, dict[str, Any]]] = []
+            ordered_results: list[SyncDeployItemResult | None] = [None] * len(card_ids)
+            for idx, cid in enumerate(card_ids):
+                card = cards_by_id.get(cid)
+                if card is None:
+                    failed_count += 1
+                    ordered_results[idx] = SyncDeployItemResult(
                         card_id=cid,
                         success=False,
-                        mode="direct" if use_direct_http else "queued",
+                        mode="direct",
                         error="角色卡不存在或已移入回收站",
                     )
-                )
-                continue
-
-            if use_direct_http:
+                    continue
                 exported = export_card_bytes(db, settings, cid, fmt="png")
                 assert exported is not None
                 png_bytes, filename, _ = exported
@@ -525,82 +556,165 @@ def deploy_cards_to_target(
                     "tags": tags,
                     "png_base64": base64.b64encode(png_bytes).decode("ascii"),
                 }
+                prepared.append((idx, cid, card.id, body))
+
+            endpoint_url = target.endpoint_url
+            req_headers = _rphub_headers(target)
+
+            def _post_one(item: tuple[int, str, str, dict[str, Any]]) -> tuple[int, str, str, str | None, str | None]:
+                idx, cid, card_id, body = item
                 try:
                     resp = client_ctx.post(
-                        f"{target.endpoint_url}/api/sync/import",
-                        headers=_rphub_headers(target),
+                        f"{endpoint_url}/api/sync/import",
+                        headers=req_headers,
                         json=body,
                     )
                     if resp.status_code >= 400:
                         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
                     resp_json = resp.json() if resp.content else {}
-                    remote_id = str(resp_json.get("remote_id") or card.id)
-                    _upsert_mapping(db, card.id, target.id, remote_id)
-                    target.status = "online"
-                    target.last_sync_at = now
-                    deployed_count += 1
-                    results.append(
-                        SyncDeployItemResult(
+                    remote_id = str(resp_json.get("remote_id") or card_id)
+                    return idx, cid, card_id, remote_id, None
+                except Exception as exc:
+                    return idx, cid, card_id, None, str(exc)
+
+            if prepared:
+                max_workers = min(4, len(prepared))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    post_outcomes = list(pool.map(_post_one, prepared))
+                for idx, cid, card_id, remote_id, err in post_outcomes:
+                    if err is None and remote_id is not None:
+                        _upsert_mapping(db, card_id, target.id, remote_id)
+                        target.status = "online"
+                        target.last_sync_at = now
+                        deployed_count += 1
+                        ordered_results[idx] = SyncDeployItemResult(
                             card_id=cid,
                             success=True,
                             mode="direct",
                             remote_id=remote_id,
                         )
+                    else:
+                        target.status = "error"
+                        failed_count += 1
+                        ordered_results[idx] = SyncDeployItemResult(
+                            card_id=cid,
+                            success=False,
+                            mode="direct",
+                            error=err or "部署失败",
+                        )
+
+            results = [r for r in ordered_results if r is not None]
+        else:
+            for cid in card_ids:
+                card = (
+                    db.execute(
+                        select(Card)
+                        .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                        .where(Card.id == cid, Card.is_deleted.is_(False))
                     )
-                except Exception as exc:
-                    target.status = "error"
+                    .scalar_one_or_none()
+                )
+                if card is None:
                     failed_count += 1
                     results.append(
                         SyncDeployItemResult(
                             card_id=cid,
                             success=False,
-                            mode="direct",
-                            error=str(exc),
+                            mode="direct" if use_direct_http else "queued",
+                            error="角色卡不存在或已移入回收站",
                         )
                     )
-            else:
-                # Queue command for browser-side SillyTavern extension (or unconfigured RP-Hub)
-                pending_cmd = db.execute(
-                    select(SyncCommand).where(
-                        SyncCommand.target_id == target.id,
-                        SyncCommand.card_id == card.id,
-                        SyncCommand.action == "deploy",
-                        SyncCommand.status == "pending",
+                    continue
+
+                if use_direct_http:
+                    exported = export_card_bytes(db, settings, cid, fmt="png")
+                    assert exported is not None
+                    png_bytes, filename, _ = exported
+                    tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
+                    body = {
+                        "card_id": card.id,
+                        "name": card.name,
+                        "filename": filename,
+                        "card_data": card.card_data or {},
+                        "tags": tags,
+                        "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+                    }
+                    try:
+                        resp = client_ctx.post(
+                            f"{target.endpoint_url}/api/sync/import",
+                            headers=_rphub_headers(target),
+                            json=body,
+                        )
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                        resp_json = resp.json() if resp.content else {}
+                        remote_id = str(resp_json.get("remote_id") or card.id)
+                        _upsert_mapping(db, card.id, target.id, remote_id)
+                        target.status = "online"
+                        target.last_sync_at = now
+                        deployed_count += 1
+                        results.append(
+                            SyncDeployItemResult(
+                                card_id=cid,
+                                success=True,
+                                mode="direct",
+                                remote_id=remote_id,
+                            )
+                        )
+                    except Exception as exc:
+                        target.status = "error"
+                        failed_count += 1
+                        results.append(
+                            SyncDeployItemResult(
+                                card_id=cid,
+                                success=False,
+                                mode="direct",
+                                error=str(exc),
+                            )
+                        )
+                else:
+                    # Queue command for browser-side SillyTavern extension (or unconfigured RP-Hub)
+                    pending_cmd = db.execute(
+                        select(SyncCommand).where(
+                            SyncCommand.target_id == target.id,
+                            SyncCommand.card_id == card.id,
+                            SyncCommand.action == "deploy",
+                            SyncCommand.status == "pending",
+                        )
+                    ).scalar_one_or_none()
+                    if pending_cmd is None:
+                        db.add(
+                            SyncCommand(
+                                id=str(uuid.uuid4()),
+                                target_id=target.id,
+                                card_id=card.id,
+                                action="deploy",
+                                remote_id="",
+                                status="pending",
+                                created_at=now,
+                            )
+                        )
+                    existing_map = db.execute(
+                        select(SyncMapping).where(
+                            SyncMapping.card_id == card.id,
+                            SyncMapping.target_id == target.id,
+                        )
+                    ).scalar_one_or_none()
+                    next_remote = (
+                        existing_map.remote_id
+                        if existing_map and not existing_map.remote_id.startswith("pending:")
+                        else f"pending:{card.id}"
                     )
-                ).scalar_one_or_none()
-                if pending_cmd is None:
-                    db.add(
-                        SyncCommand(
-                            id=str(uuid.uuid4()),
-                            target_id=target.id,
-                            card_id=card.id,
-                            action="deploy",
-                            remote_id="",
-                            status="pending",
-                            created_at=now,
+                    _upsert_mapping(db, card.id, target.id, next_remote)
+                    deployed_count += 1
+                    results.append(
+                        SyncDeployItemResult(
+                            card_id=cid,
+                            success=True,
+                            mode="queued",
+                            remote_id=next_remote,
                         )
                     )
-                existing_map = db.execute(
-                    select(SyncMapping).where(
-                        SyncMapping.card_id == card.id,
-                        SyncMapping.target_id == target.id,
-                    )
-                ).scalar_one_or_none()
-                next_remote = (
-                    existing_map.remote_id
-                    if existing_map and not existing_map.remote_id.startswith("pending:")
-                    else f"pending:{card.id}"
-                )
-                _upsert_mapping(db, card.id, target.id, next_remote)
-                deployed_count += 1
-                results.append(
-                    SyncDeployItemResult(
-                        card_id=cid,
-                        success=True,
-                        mode="queued",
-                        remote_id=next_remote,
-                    )
-                )
     finally:
         if should_close:
             client_ctx.close()
@@ -1051,9 +1165,15 @@ def external_list_pending_commands(
     targets = ensure_default_targets(db)
     target = targets[target_type]
     now = _utcnow()
-    target.status = "online"
-    target.last_sync_at = now
-    db.commit()
+    last_sync_utc = _as_utc(target.last_sync_at)
+    if (
+        target.status != "online"
+        or last_sync_utc is None
+        or (now - last_sync_utc) >= timedelta(seconds=15)
+    ):
+        target.status = "online"
+        target.last_sync_at = now
+        db.commit()
 
     commands = (
         db.execute(
@@ -1065,6 +1185,20 @@ def external_list_pending_commands(
         .all()
     )
 
+    card_ids = list({cmd.card_id for cmd in commands if cmd.card_id})
+    cards_by_id: dict[str, Card] = {}
+    if card_ids:
+        loaded_cards = (
+            db.execute(
+                select(Card)
+                .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                .where(Card.id.in_(card_ids))
+            )
+            .scalars()
+            .all()
+        )
+        cards_by_id = {c.id: c for c in loaded_cards}
+
     items: list[SyncCommandItem] = []
     for cmd in commands:
         card_name = ""
@@ -1072,14 +1206,7 @@ def external_list_pending_commands(
         dl_png: str | None = None
         dl_json: str | None = None
         if cmd.card_id:
-            card = (
-                db.execute(
-                    select(Card)
-                    .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
-                    .where(Card.id == cmd.card_id)
-                )
-                .scalar_one_or_none()
-            )
+            card = cards_by_id.get(cmd.card_id)
             if card is not None:
                 card_name = card.name
                 tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
