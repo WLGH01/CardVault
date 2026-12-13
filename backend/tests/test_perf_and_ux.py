@@ -157,3 +157,44 @@ def test_universal_preset_default_platform(client):
     assert body["imported_count"] == 1
     assert body["results"][0]["preset"]["platform"] == "both"
     assert body["results"][0]["preset"]["category"] == "chat"
+
+
+def test_trash_count_and_deferred_card_counts(client):
+    tc, _ = client
+    card_payload = {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": {
+            "name": "CountHero",
+            "description": "Test SQL json counts",
+            "alternate_greetings": ["Hi 1", "Hi 2"],
+            "character_book": {
+                "entries": {
+                    "0": {"keys": ["k1"], "content": "c1"},
+                    "1": {"keys": ["k2"], "content": "c2"},
+                    "2": {"keys": ["k3"], "content": "c3"},
+                }
+            },
+            "extensions": {
+                "regex_scripts": [
+                    {"id": "r1", "scriptName": "Regex1", "findRegex": "a", "replaceString": "b", "placement": [1], "disabled": False}
+                ]
+            },
+        },
+    }
+    imp = tc.post(
+        "/api/cards/import",
+        files=[("files", ("count_hero.json", json.dumps(card_payload).encode("utf-8"), "application/json"))],
+        data={"platform_support": "both"},
+    )
+    assert imp.status_code == 200
+    card_id = imp.json()["results"][0]["card"]["id"]
+
+    listed = tc.get("/api/cards").json()["items"][0]
+    assert listed["lorebook_count"] == 3
+    assert listed["regex_count"] == 1
+    assert listed["alt_greetings_count"] == 2
+
+    assert tc.get("/api/trash/count").json()["trash_count"] == 0
+    tc.delete(f"/api/cards/{card_id}")
+    assert tc.get("/api/trash/count").json()["trash_count"] == 1

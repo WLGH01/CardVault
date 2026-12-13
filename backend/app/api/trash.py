@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.db.models import Card
 from app.schemas import BatchActionResponse, CardIdsRequest, CardListResponse
 from app.services.card_service import (
     empty_trash,
@@ -13,6 +15,14 @@ from app.services.card_service import (
 )
 
 router = APIRouter(prefix="/trash", tags=["trash"])
+
+
+@router.get("/count")
+def get_trash_count(db: Session = Depends(get_db)) -> dict[str, int]:
+    count = db.execute(
+        select(func.count(Card.id)).where(Card.is_deleted.is_(True))
+    ).scalar_one()
+    return {"trash_count": int(count)}
 
 
 @router.get("", response_model=CardListResponse)

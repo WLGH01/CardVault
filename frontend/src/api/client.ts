@@ -102,6 +102,8 @@ export function getThumbUrl(
 export const api = {
   getDashboardStats: () => request<DashboardStats>("/api/dashboard/stats"),
 
+  getTrashCount: () => request<{ trash_count: number }>("/api/trash/count"),
+
   listCards: (params: {
     platform_support?: string;
     deployed_to?: string;

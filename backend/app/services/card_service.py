@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import bindparam, func, or_, select, text
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.core.config import Settings
 from app.db.models import Card, CardTag, CardVersion, SyncMapping, SyncTarget, Tag
@@ -92,15 +92,92 @@ def _cleanup_thumbs_for_rel_path(settings: Settings, rel_path: str | None) -> No
 def _fetch_version_counts(db: Session, card_ids: list[str]) -> dict[str, int]:
     if not card_ids:
         return {}
-    rows = db.execute(
-        select(CardVersion.card_id, func.count(CardVersion.id))
-        .where(CardVersion.card_id.in_(card_ids))
-        .group_by(CardVersion.card_id)
-    ).all()
-    return {str(cid): int(cnt) for cid, cnt in rows}
+    out: dict[str, int] = {}
+    unique_ids = list(dict.fromkeys(card_ids))
+    for i in range(0, len(unique_ids), 400):
+        chunk = unique_ids[i : i + 400]
+        rows = db.execute(
+            select(CardVersion.card_id, func.count(CardVersion.id))
+            .where(CardVersion.card_id.in_(chunk))
+            .group_by(CardVersion.card_id)
+        ).all()
+        for cid, cnt in rows:
+            out[str(cid)] = int(cnt)
+    return out
 
 
-def card_to_summary(card: Card, version_count: int | None = None) -> CardSummary:
+_CARD_COUNTS_SQL = text(
+    """
+    SELECT
+      id,
+      CASE
+        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
+          CASE json_type(card_data, '$.data.character_book.entries')
+            WHEN 'array' THEN json_array_length(card_data, '$.data.character_book.entries')
+            WHEN 'object' THEN (SELECT COUNT(*) FROM json_each(card_data, '$.data.character_book.entries'))
+            ELSE 0
+          END
+        WHEN json_valid(card_data) THEN
+          CASE json_type(card_data, '$.character_book.entries')
+            WHEN 'array' THEN json_array_length(card_data, '$.character_book.entries')
+            WHEN 'object' THEN (SELECT COUNT(*) FROM json_each(card_data, '$.character_book.entries'))
+            ELSE 0
+          END
+        ELSE 0
+      END AS lore_count,
+      CASE
+        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
+          CASE json_type(card_data, '$.data.extensions.regex_scripts')
+            WHEN 'array' THEN json_array_length(card_data, '$.data.extensions.regex_scripts')
+            ELSE 0
+          END
+        WHEN json_valid(card_data) THEN
+          CASE json_type(card_data, '$.extensions.regex_scripts')
+            WHEN 'array' THEN json_array_length(card_data, '$.extensions.regex_scripts')
+            ELSE 0
+          END
+        ELSE 0
+      END AS regex_count,
+      CASE
+        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
+          CASE json_type(card_data, '$.data.alternate_greetings')
+            WHEN 'array' THEN json_array_length(card_data, '$.data.alternate_greetings')
+            ELSE 0
+          END
+        WHEN json_valid(card_data) THEN
+          CASE json_type(card_data, '$.alternate_greetings')
+            WHEN 'array' THEN json_array_length(card_data, '$.alternate_greetings')
+            ELSE 0
+          END
+        ELSE 0
+      END AS alt_count
+    FROM cards
+    WHERE id IN :ids
+    """
+).bindparams(bindparam("ids", expanding=True))
+
+
+def _fetch_card_counts(db: Session, card_ids: list[str]) -> dict[str, tuple[int, int, int]]:
+    if not card_ids:
+        return {}
+    out: dict[str, tuple[int, int, int]] = {}
+    unique_ids = list(dict.fromkeys(card_ids))
+    try:
+        for i in range(0, len(unique_ids), 400):
+            chunk = unique_ids[i : i + 400]
+            rows = db.execute(_CARD_COUNTS_SQL, {"ids": chunk}).all()
+            for cid, lore_cnt, regex_cnt, alt_cnt in rows:
+                out[str(cid)] = (int(lore_cnt or 0), int(regex_cnt or 0), int(alt_cnt or 0))
+    except Exception:
+        return {}
+    return out
+
+
+def card_to_summary(
+    card: Card,
+    version_count: int | None = None,
+    card_counts: tuple[int, int, int] | None = None,
+) -> CardSummary:
     tags = [
         TagItem(
             id=ct.tag.id,
@@ -114,7 +191,10 @@ def card_to_summary(card: Card, version_count: int | None = None) -> CardSummary
     deployed_targets = sorted(
         {m.target.type for m in card.sync_mappings if m.target is not None}
     )
-    lore_count, regex_count, alt_count = _extract_card_counts(card.card_data or {})
+    if card_counts is not None:
+        lore_count, regex_count, alt_count = card_counts
+    else:
+        lore_count, regex_count, alt_count = _extract_card_counts(card.card_data or {})
     has_avatar = bool(card.avatar_path)
     ver_token = Path(card.avatar_path).stem if card.avatar_path else ""
     resolved_vc = (
@@ -350,6 +430,7 @@ def list_cards(
 
     paged_stmt = (
         filter_stmt.options(
+            defer(Card.card_data),
             selectinload(Card.card_tags).selectinload(CardTag.tag),
             selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
         )
@@ -358,10 +439,19 @@ def list_cards(
         .limit(page_size)
     )
     paged = db.execute(paged_stmt).scalars().all()
-    version_counts = _fetch_version_counts(db, [c.id for c in paged])
+    paged_ids = [c.id for c in paged]
+    version_counts = _fetch_version_counts(db, paged_ids)
+    card_counts_map = _fetch_card_counts(db, paged_ids)
 
     return CardListResponse(
-        items=[card_to_summary(card, version_count=version_counts.get(card.id, 1)) for card in paged],
+        items=[
+            card_to_summary(
+                card,
+                version_count=version_counts.get(card.id, 1),
+                card_counts=card_counts_map.get(card.id),
+            )
+            for card in paged
+        ],
         total=total,
         page=page,
         page_size=page_size,

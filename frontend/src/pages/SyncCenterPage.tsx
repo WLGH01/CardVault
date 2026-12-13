@@ -439,6 +439,7 @@ export function SyncCenterPage() {
   const vaultCardsRef = useRef<CardSummary[]>([]);
   const inFlightMutationsRef = useRef(0);
   const prevDeployedSigRef = useRef<string | null>(null);
+  const overviewLoadedRef = useRef(false);
 
   overviewRef.current = overview;
   vaultCardsRef.current = vaultCards;
@@ -533,6 +534,7 @@ export function SyncCenterPage() {
           }),
         ]);
         setOverview(ov);
+        overviewLoadedRef.current = true;
         setVaultCards(vc.items);
         setVaultTotal(vc.total);
         setVaultPage(1);
@@ -553,8 +555,12 @@ export function SyncCenterPage() {
   );
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (!overviewLoadedRef.current) {
+      void loadAll();
+    } else {
+      void loadVaultCards();
+    }
+  }, [loadAll, loadVaultCards]);
 
   const runAutoSync = useCallback(
     async (options?: { force?: boolean; cooldownMs?: number }) => {
@@ -583,7 +589,10 @@ export function SyncCenterPage() {
   );
 
   useEffect(() => {
-    void runAutoSync({ cooldownMs: 8000 });
+    const timer = window.setTimeout(() => {
+      void runAutoSync({ cooldownMs: 8000 });
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [runAutoSync]);
 
   useEffect(() => {
@@ -1250,7 +1259,7 @@ export function SyncCenterPage() {
               void loadAll();
               void runAutoSync({ force: true });
             }}
-            disabled={loading || autoSyncing}
+            disabled={loading}
           >
             <RefreshCw className={`h-4 w-4 ${loading || autoSyncing ? "animate-spin" : ""}`} />
             {autoSyncing ? "同步中..." : "刷新"}

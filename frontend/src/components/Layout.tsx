@@ -57,13 +57,16 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
       return;
     }
     api
-      .getDashboardStats()
+      .getTrashCount()
       .then((s) => setTrashCount(s.trash_count))
       .catch(() => {});
   }, [trashCountOverride]);
 
   useEffect(() => {
-    void triggerAutoSync({ cooldownMs: 8000 });
+    const timer = window.setTimeout(() => {
+      void triggerAutoSync({ cooldownMs: 8000 });
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {

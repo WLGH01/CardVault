@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.core.config import Settings
 from app.db.models import Card, CardTag, Preset, SyncMapping, SyncTarget, Tag
 from app.schemas import DashboardStats, RatingBucket, SyncTargetStatus, TopTagStat
-from app.services.card_service import _fetch_version_counts, card_to_summary
+from app.services.card_service import _fetch_card_counts, _fetch_version_counts, card_to_summary
 from app.services.sync_service import _compute_target_status
+
+_DIR_SIZE_CACHE: dict[str, tuple[float, int]] = {}
+_DIR_SIZE_TTL_SEC = 30.0
 
 
 def _compute_dir_size(root: Path) -> int:
     if not root.exists():
         return 0
+    key = str(root)
+    now = time.monotonic()
+    cached = _DIR_SIZE_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < _DIR_SIZE_TTL_SEC:
+        return cached[1]
     total = 0
     for item in root.rglob("*"):
         if item.is_file():
@@ -22,6 +31,7 @@ def _compute_dir_size(root: Path) -> int:
                 total += item.stat().st_size
             except OSError:
                 continue
+    _DIR_SIZE_CACHE[key] = (now, total)
     return total
 
 
@@ -138,6 +148,7 @@ def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
         db.execute(
             select(Card)
             .options(
+                defer(Card.card_data),
                 selectinload(Card.card_tags).selectinload(CardTag.tag),
                 selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
             )
@@ -148,9 +159,15 @@ def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
         .scalars()
         .all()
     )
-    version_counts = _fetch_version_counts(db, [c.id for c in recent_models])
+    recent_ids = [c.id for c in recent_models]
+    version_counts = _fetch_version_counts(db, recent_ids)
+    card_counts_map = _fetch_card_counts(db, recent_ids)
     recent_cards = [
-        card_to_summary(card, version_count=version_counts.get(card.id, 1))
+        card_to_summary(
+            card,
+            version_count=version_counts.get(card.id, 1),
+            card_counts=card_counts_map.get(card.id),
+        )
         for card in recent_models
     ]
 
