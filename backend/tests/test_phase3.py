@@ -46,6 +46,7 @@ def client(tmp_path: Path):
         data_dir=tmp_path / "data",
         static_dir=tmp_path / "no_static",
         api_key="phase3-secret-key",
+        rphub_poll_seconds=0,
     )
     app = create_app(settings)
     with TestClient(app) as tc:
@@ -658,3 +659,23 @@ def test_auto_sync_and_remote_deletion_reconciliation(client):
     st_names = {item["card"]["name"] for item in st_after}
     assert st_names == {"Alpha", "Gamma"}
     assert tc.get("/api/cards").json()["total"] == 3
+
+
+def test_partial_pull_preserves_other_mappings(client):
+    tc, settings = client
+    tc.put("/api/sync/targets/rphub", json={"endpoint_url": "http://rp.test", "api_key": "test"})
+
+    def handler(request):
+        ids = request.url.params.get_list("id")
+        return httpx.Response(200, json={
+            "partial": bool(ids),
+            "cards": [{"remote_id": key, "name": key, "card_data": {"name": key}}
+                      for key in ids or ["first"]]
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as remote, get_session_factory()() as db:
+        assert pull_from_target(db, settings, "rphub", http_client=remote).imported_count == 1
+        result = pull_from_target(db, settings, "rphub", http_client=remote, remote_ids=["new"])
+        assert result.imported_count == 1 and result.removed_count == 0
+    cards = tc.get("/api/cards").json()["items"]
+    assert len(cards) == 2 and all("rphub" in card["deployed_targets"] for card in cards)

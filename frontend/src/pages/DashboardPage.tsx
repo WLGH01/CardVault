@@ -21,7 +21,7 @@ import {
   YAxis,
 } from "recharts";
 import { SYNC_COMPLETED_EVENT, api, formatBytes, formatDateTime, getThumbUrl } from "@/api/client";
-import type { DashboardStats, SyncAutoResponse } from "@/types";
+import type { DashboardStats } from "@/types";
 import { Badge, platformLabel } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { StarRating } from "@/components/ui/StarRating";
@@ -45,16 +45,8 @@ export function DashboardPage() {
 
   useEffect(() => {
     void load();
-    const onSynced = (evt: Event) => {
-      const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
-      if (
-        detail &&
-        (detail.rphub.imported_count > 0 ||
-          detail.rphub.removed_count > 0 ||
-          detail.sillytavern.queued_command_id)
-      ) {
-        api.getDashboardStats().then(setStats).catch(() => {});
-      }
+    const onSynced = () => {
+      api.getDashboardStats().then(setStats).catch(() => {});
     };
     window.addEventListener(SYNC_COMPLETED_EVENT, onSynced);
     return () => window.removeEventListener(SYNC_COMPLETED_EVENT, onSynced);

@@ -46,6 +46,7 @@ export interface CardListResponse {
 type int_or_number = number;
 
 export interface ImportFileResult {
+  duplicate: boolean;
   filename: string;
   success: boolean;
   card: CardSummary | null;
@@ -54,6 +55,7 @@ export interface ImportFileResult {
 }
 
 export interface BatchImportResponse {
+  duplicate_count: number;
   imported_count: number;
   failed_count: number;
   results: ImportFileResult[];

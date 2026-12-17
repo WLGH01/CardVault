@@ -15,6 +15,7 @@ from app.api import ai, backup, cards, dashboard, gacha, health, presets, sync, 
 from app.core.config import BACKEND_DIR, Settings, ensure_data_dirs, get_settings, resolve_api_key
 from app.db import models  # noqa: F401
 from app.db.database import Base, init_engine
+from app.services.background_sync import background_sync, card_notifications
 
 
 def _run_migrations(settings: Settings) -> None:
@@ -40,7 +41,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         # Ensure metadata consistency even when using a custom in-flight schema
         Base.metadata.create_all(bind=engine)
         app.state.settings = settings
-        yield
+        async with background_sync(settings) as reload_sync, card_notifications() as subscribers:
+            app.state.card_subscribers = subscribers
+            app.state.reload_sync = reload_sync
+            yield
 
     app = FastAPI(
         title=settings.app_name,

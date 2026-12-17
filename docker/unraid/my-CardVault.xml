@@ -49,5 +49,8 @@
   <Config Name="CARDVAULT_PORT" Target="CARDVAULT_PORT" Default="8000" Mode="" Description="容器内部 FastAPI 监听端口（与 Web Port 容器端口保持一致，通常无需修改）。" Type="Variable" Display="advanced" Required="false" Mask="false">8000</Config>
   <Config Name="CARDVAULT_DATA_DIR" Target="CARDVAULT_DATA_DIR" Default="/app/data" Mode="" Description="容器内部持久化数据路径，对应 AppData 挂载。" Type="Variable" Display="advanced" Required="false" Mask="false">/app/data</Config>
   <Config Name="CARDVAULT_API_KEY" Target="CARDVAULT_API_KEY" Default="" Mode="" Description="可选固定 X-API-Key；留空时首次启动会在 /app/data/.api_key 自动生成随机密钥。" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="酒馆角色目录" Target="/st-characters" Default="" Mode="ro" Description="可选。只读挂载指定酒馆用户的 characters 目录，同时设置下方监听路径。" Type="Path" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="酒馆监听路径" Target="CARDVAULT_ST_CHARACTERS_DIR" Default="" Mode="" Description="启用时填写 /st-characters，不挂载时留空。" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="RP-Hub 补漏间隔" Target="CARDVAULT_RPHUB_POLL_SECONDS" Default="900" Mode="" Description="单位秒，默认 15 分钟。新卡实时同步，设为 0 关闭 RP-Hub 自动同步。" Type="Variable" Display="advanced" Required="false" Mask="false">900</Config>
   <TailscaleStateDir/>
 </Container>

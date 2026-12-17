@@ -70,6 +70,7 @@ class CardUpdate(BaseModel):
 
 
 class ImportFileResult(BaseModel):
+    duplicate: bool = False
     filename: str
     success: bool
     card: CardSummary | None = None
@@ -78,6 +79,7 @@ class ImportFileResult(BaseModel):
 
 
 class BatchImportResponse(BaseModel):
+    duplicate_count: int = 0
     imported_count: int
     failed_count: int
     results: list[ImportFileResult]
@@ -389,6 +391,7 @@ class ExternalReportedCard(BaseModel):
 
 
 class ExternalReportRequest(BaseModel):
+    verify_new_cards: bool = False
     target_type: SyncTargetType = "sillytavern"
     cards: list[ExternalReportedCard] = Field(default_factory=list)
     is_full_snapshot: bool = False

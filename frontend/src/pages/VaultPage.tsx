@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState, type DragEvent } from "react";
+import { memo, useRef, useCallback, useEffect, useState, type DragEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -29,7 +29,6 @@ import type {
   CardSummary,
   ImportFileResult,
   PlatformSupport,
-  SyncAutoResponse,
   TagItem,
 } from "@/types";
 import { Badge, platformLabel } from "@/components/ui/Badge";
@@ -50,7 +49,7 @@ type PosterSize = "compact" | "medium" | "large";
 
 const GRID_CLASSES: Record<PosterSize, string> = {
   compact: "grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7",
-  medium: "grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5",
+  medium: "grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(190px,1fr))] sm:gap-4",
   large: "grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4",
 };
 
@@ -317,8 +316,10 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
     }
   }, []);
 
-  const loadCards = useCallback(async () => {
-    setLoading(true);
+  const requestId = useRef(0);
+  const loadCards = useCallback(async (silent = false) => {
+    const id = ++requestId.current;
+    if (!silent) setLoading(true);
     try {
       const res = await api.listCards({
         platform_support: platform,
@@ -332,13 +333,14 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
         page,
         page_size: pageSize,
       });
+      if (id !== requestId.current) return;
       setCards(res.items);
       setTotal(res.total);
-      setSelectedIds(new Set());
+      if (!silent) setSelectedIds(new Set());
     } catch (err) {
-      notify(err instanceof Error ? err.message : "加载角色卡失败", "error");
+      if (!silent && id === requestId.current) notify(err instanceof Error ? err.message : "加载角色卡失败", "error");
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [platform, deployedTo, selectedTags, tagMode, minRating, debouncedQ, sortBy, sortOrder, page, pageSize, notify]);
 
@@ -351,20 +353,13 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
   }, [loadCards]);
 
   useEffect(() => {
-    const onSynced = (evt: Event) => {
-      const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
-      if (
-        detail &&
-        (detail.rphub.imported_count > 0 ||
-          detail.rphub.removed_count > 0 ||
-          detail.rphub.matched_count > 0)
-      ) {
-        void loadCards();
-      }
+    const onSynced = () => {
+      void loadCards(true);
+      void loadTags();
     };
     window.addEventListener(SYNC_COMPLETED_EVENT, onSynced);
     return () => window.removeEventListener(SYNC_COMPLETED_EVENT, onSynced);
-  }, [loadCards]);
+  }, [loadCards, loadTags]);
 
   useEffect(() => {
     if (initialTag) {
@@ -425,23 +420,34 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
     }
   };
 
+  const submitting = useRef(false);
   const handleImportSubmit = async () => {
-    if (importFiles.length === 0) return;
+    if (!importFiles.length || submitting.current) return;
+    submitting.current = true;
     setImporting(true);
     try {
       const res = await api.importCards(importFiles, importPlatform, importExtraTags);
-      setImportResults(res.results);
-      if (res.imported_count > 0) {
-        notify(
-          `成功导入 ${res.imported_count} 张角色卡${res.failed_count > 0 ? `，失败 ${res.failed_count} 张` : ""}`,
-        );
-        await Promise.all([loadCards(), loadTags()]);
-      } else {
-        notify("导入失败，请检查文件是否为有效的酒馆 PNG/JSON 卡", "error");
+      const failed = res.results.filter((result) => !result.success);
+      setImportFiles(importFiles.filter((_, i) => !res.results[i]?.success));
+      setImportResults(failed.length ? failed : null);
+      if (!failed.length) {
+        setImportOpen(false);
+        setImportExtraTags("");
+      }
+      const summary = [
+        `新增 ${res.imported_count} 张`,
+        res.duplicate_count && `跳过重复 ${res.duplicate_count} 张`,
+        res.failed_count && `失败 ${res.failed_count} 张`,
+      ].filter(Boolean).join("，");
+      notify(summary, failed.length ? "error" : "success");
+      if (res.imported_count) {
+        void loadCards(true);
+        void loadTags();
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : "导入失败", "error");
     } finally {
+      submitting.current = false;
       setImporting(false);
     }
   };
@@ -556,6 +562,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
   const handleDropFiles = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (submitting.current) return;
     const dropped = Array.from(e.dataTransfer.files).filter((f) => {
       const lower = f.name.toLowerCase();
       return lower.endsWith(".png") || lower.endsWith(".json");
@@ -570,7 +577,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
-    <div className="space-y-5 pb-20">
+    <div className="space-y-4 pb-20">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -656,7 +663,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
       {/* 搜索与筛选面板 */}
       <div className="cv-glass space-y-3.5 rounded-2xl border border-line/80 p-4">
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[220px] flex-1">
+          <div className="relative min-w-0 basis-full sm:min-w-[220px] sm:flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
             <input
               value={q}
@@ -754,7 +761,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
         {/* 标签多选筛选 */}
         {allTags.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
+          <div className="flex max-h-36 flex-wrap items-center gap-1.5 overflow-y-auto border-t border-line pt-3">
             <div className="mr-1 flex items-center gap-1.5 text-xs text-ink-muted">
               <span>标签:</span>
               <button
@@ -946,12 +953,12 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
       {/* 批量导入弹窗 */}
       <Modal
         open={importOpen}
-        onClose={() => setImportOpen(false)}
+        onClose={() => { if (!submitting.current) setImportOpen(false); }}
         title="导入角色卡 (PNG V2/V3 & JSON)"
-        subtitle="支持批量上传，系统将自动提取酒馆角色卡内嵌标签并写入标签库"
+        subtitle="自动提取标签并跳过重复卡片。导入完成后仅保留失败文件。"
         maxWidth="max-w-2xl"
       >
-        <div className="space-y-4">
+        <fieldset disabled={importing} className="min-w-0 space-y-4">
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={handleDropFiles}
@@ -959,7 +966,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
           >
             <Upload className="mb-2 h-8 w-8 text-indigo-500 dark:text-indigo-400" />
             <p className="text-sm text-ink-secondary">
-              拖放多张 `.png` 或 `.json` 角色卡到此处，或点击下方按钮选择
+              拖放多张 PNG 或 JSON 角色卡到此处，或点击下方按钮选择
             </p>
             <label className="mt-3 cursor-pointer rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500">
               选择角色卡文件
@@ -971,6 +978,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
                 onChange={(e) => {
                   const files = Array.from(e.target.files ?? []);
                   setImportFiles((prev) => [...prev, ...files]);
+                  e.target.value = "";
                 }}
               />
             </label>
@@ -982,7 +990,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
                 <span>待导入 {importFiles.length} 个文件</span>
                 <button
                   type="button"
-                  onClick={() => setImportFiles([])}
+                  onClick={() => { setImportFiles([]); setImportResults(null); }}
                   className="text-rose-500 hover:underline"
                 >
                   清空列表
@@ -1022,24 +1030,10 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
 
           {importResults && (
             <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-xl border border-line bg-inset p-3 text-xs">
-              <div className="font-semibold text-ink-secondary">导入结果明细：</div>
+              <div className="font-semibold text-ink-secondary">以下文件未导入，可修正后重试</div>
               {importResults.map((r, idx) => (
-                <div
-                  key={`${r.filename}-${idx}`}
-                  className={`rounded-lg px-2.5 py-1.5 ${
-                    r.success
-                      ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
-                      : "bg-rose-50 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
-                  }`}
-                >
-                  <div className="font-medium">
-                    {r.filename} — {r.success ? `成功 (${r.card?.name})` : `失败: ${r.error}`}
-                  </div>
-                  {r.success && r.extracted_tags.length > 0 && (
-                    <div className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
-                      自动提取酒馆标签: {r.extracted_tags.join(", ")}
-                    </div>
-                  )}
+                <div key={idx} className="break-words rounded-lg bg-rose-50 px-2.5 py-1.5 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                  {r.filename} — {r.error}
                 </div>
               ))}
             </div>
@@ -1057,7 +1051,7 @@ export function VaultPage({ onTrashChange }: VaultPageProps) {
               {importing ? "正在解析导入..." : `开始导入 (${importFiles.length})`}
             </Button>
           </div>
-        </div>
+        </fieldset>
       </Modal>
 
       {/* 标签管理弹窗 */}

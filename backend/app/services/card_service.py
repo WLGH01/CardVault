@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
-from sqlalchemy import bindparam, func, or_, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session, defer, selectinload
 
 from app.core.config import Settings
@@ -24,7 +24,7 @@ from app.schemas import (
     ImportFileResult,
     TagItem,
 )
-from app.services.card_hash import compute_content_hash, compute_file_md5
+from app.services.card_hash import compute_body_hash, compute_content_hash, compute_file_md5
 from app.services.png_card import (
     CardParseError,
     build_placeholder_png,
@@ -106,77 +106,9 @@ def _fetch_version_counts(db: Session, card_ids: list[str]) -> dict[str, int]:
     return out
 
 
-_CARD_COUNTS_SQL = text(
-    """
-    SELECT
-      id,
-      CASE
-        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
-          CASE json_type(card_data, '$.data.character_book.entries')
-            WHEN 'array' THEN json_array_length(card_data, '$.data.character_book.entries')
-            WHEN 'object' THEN (SELECT COUNT(*) FROM json_each(card_data, '$.data.character_book.entries'))
-            ELSE 0
-          END
-        WHEN json_valid(card_data) THEN
-          CASE json_type(card_data, '$.character_book.entries')
-            WHEN 'array' THEN json_array_length(card_data, '$.character_book.entries')
-            WHEN 'object' THEN (SELECT COUNT(*) FROM json_each(card_data, '$.character_book.entries'))
-            ELSE 0
-          END
-        ELSE 0
-      END AS lore_count,
-      CASE
-        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
-          CASE json_type(card_data, '$.data.extensions.regex_scripts')
-            WHEN 'array' THEN json_array_length(card_data, '$.data.extensions.regex_scripts')
-            ELSE 0
-          END
-        WHEN json_valid(card_data) THEN
-          CASE json_type(card_data, '$.extensions.regex_scripts')
-            WHEN 'array' THEN json_array_length(card_data, '$.extensions.regex_scripts')
-            ELSE 0
-          END
-        ELSE 0
-      END AS regex_count,
-      CASE
-        WHEN json_valid(card_data) AND json_type(card_data, '$.data') = 'object' THEN
-          CASE json_type(card_data, '$.data.alternate_greetings')
-            WHEN 'array' THEN json_array_length(card_data, '$.data.alternate_greetings')
-            ELSE 0
-          END
-        WHEN json_valid(card_data) THEN
-          CASE json_type(card_data, '$.alternate_greetings')
-            WHEN 'array' THEN json_array_length(card_data, '$.alternate_greetings')
-            ELSE 0
-          END
-        ELSE 0
-      END AS alt_count
-    FROM cards
-    WHERE id IN :ids
-    """
-).bindparams(bindparam("ids", expanding=True))
-
-
-def _fetch_card_counts(db: Session, card_ids: list[str]) -> dict[str, tuple[int, int, int]]:
-    if not card_ids:
-        return {}
-    out: dict[str, tuple[int, int, int]] = {}
-    unique_ids = list(dict.fromkeys(card_ids))
-    try:
-        for i in range(0, len(unique_ids), 400):
-            chunk = unique_ids[i : i + 400]
-            rows = db.execute(_CARD_COUNTS_SQL, {"ids": chunk}).all()
-            for cid, lore_cnt, regex_cnt, alt_cnt in rows:
-                out[str(cid)] = (int(lore_cnt or 0), int(regex_cnt or 0), int(alt_cnt or 0))
-    except Exception:
-        return {}
-    return out
-
-
 def card_to_summary(
     card: Card,
     version_count: int | None = None,
-    card_counts: tuple[int, int, int] | None = None,
 ) -> CardSummary:
     tags = [
         TagItem(
@@ -191,10 +123,7 @@ def card_to_summary(
     deployed_targets = sorted(
         {m.target.type for m in card.sync_mappings if m.target is not None}
     )
-    if card_counts is not None:
-        lore_count, regex_count, alt_count = card_counts
-    else:
-        lore_count, regex_count, alt_count = _extract_card_counts(card.card_data or {})
+    lore_count, regex_count, alt_count = card.counts or _extract_card_counts(card.card_data or {})
     has_avatar = bool(card.avatar_path)
     ver_token = Path(card.avatar_path).stem if card.avatar_path else ""
     resolved_vc = (
@@ -262,12 +191,24 @@ def _load_card_with_relations(db: Session, card_id: str) -> Card | None:
     return db.execute(stmt).scalar_one_or_none()
 
 
+def find_duplicate(db: Session, *, file_md5=None, content_hash=None, body_hash=None) -> Card | None:
+    for column, value in ((Card.file_md5, file_md5), (Card.content_hash, content_hash),
+                          (Card.body_hash, body_hash)):
+        if value:
+            hit = db.scalar(select(Card).where(Card.is_deleted.is_(False), column == value)
+                            .order_by(Card.avatar_path.is_(None), Card.created_at).limit(1))
+            if hit is not None:
+                return hit
+    return None
+
+
 def import_card_file(
     db: Session,
     settings: Settings,
     filename: str,
     raw_bytes: bytes,
     *,
+    sync_import: bool = False,
     platform_support: str = "both",
     extra_tags: list[str] | None = None,
 ) -> ImportFileResult:
@@ -276,13 +217,26 @@ def import_card_file(
     except CardParseError as exc:
         return ImportFileResult(filename=filename, success=False, error=str(exc))
 
+    file_md5 = compute_file_md5(raw_bytes)
+    content_hash = compute_content_hash(parsed.card_data)
+    body_hash = compute_body_hash(parsed.card_data)
+    # Serialize the check and insert across SQLite connections, including plugin uploads.
+    if not db.connection().connection.driver_connection.in_transaction:
+        db.execute(text("BEGIN IMMEDIATE"))
+    existing = find_duplicate(db, file_md5=file_md5, content_hash=content_hash,
+                              body_hash=body_hash if sync_import else None)
+    if existing is not None:
+        result = ImportFileResult(filename=filename, success=True, duplicate=True,
+                                  card=card_to_summary(existing))
+        db.commit()
+        return result
+
     card_id = str(uuid.uuid4())
     avatar_rel: str | None = None
     if parsed.is_png:
         settings.avatars_dir.mkdir(parents=True, exist_ok=True)
         avatar_rel = f"avatars/{card_id}.png"
         (settings.data_dir / avatar_rel).write_bytes(raw_bytes)
-        _prewarm_avatar_thumb(settings, avatar_rel)
 
     now = _utcnow()
     card = Card(
@@ -296,8 +250,10 @@ def import_card_file(
         platform_support=platform_support if platform_support in {"sillytavern", "rphub", "both"} else "both",
         rating=0.0,
         file_size=len(raw_bytes),
-        file_md5=compute_file_md5(raw_bytes),
-        content_hash=compute_content_hash(parsed.card_data),
+        file_md5=file_md5,
+        counts=list(_extract_card_counts(parsed.card_data)),
+        body_hash=body_hash,
+        content_hash=content_hash,
         is_deleted=False,
         created_at=now,
         updated_at=now,
@@ -441,14 +397,12 @@ def list_cards(
     paged = db.execute(paged_stmt).scalars().all()
     paged_ids = [c.id for c in paged]
     version_counts = _fetch_version_counts(db, paged_ids)
-    card_counts_map = _fetch_card_counts(db, paged_ids)
 
     return CardListResponse(
         items=[
             card_to_summary(
                 card,
                 version_count=version_counts.get(card.id, 1),
-                card_counts=card_counts_map.get(card.id),
             )
             for card in paged
         ],
@@ -523,6 +477,7 @@ def update_card(db: Session, card_id: str, payload: CardUpdate) -> CardDetail | 
                 updated_data["tags"] = cleaned_names
             card.card_data = updated_data
 
+    card.content_hash = compute_content_hash(card.card_data)
     card.updated_at = _utcnow()
     db.commit()
     loaded = _load_card_with_relations(db, card_id)
@@ -659,6 +614,8 @@ def save_card_content(
     inner = merged_data.get("data") if isinstance(merged_data.get("data"), dict) else merged_data
 
     card.card_data = merged_data
+    card.counts = list(_extract_card_counts(merged_data))
+    card.body_hash = compute_body_hash(merged_data)
     card.content_hash = compute_content_hash(merged_data)
     card.name = str(inner.get("name") or card.name).strip()[:255] or card.name
     card.description = str(inner.get("description") or "")
@@ -721,8 +678,6 @@ def replace_card_avatar(
             old_full = settings.data_dir / old_rel
             if old_full.exists() and old_full.is_file():
                 old_full.unlink(missing_ok=True)
-
-    _prewarm_avatar_thumb(settings, new_rel)
 
     db.commit()
     loaded = _load_card_with_relations(db, card_id)
@@ -838,10 +793,10 @@ def export_card_bytes(
 
 
 def get_avatar_path(db: Session, settings: Settings, card_id: str) -> Path | None:
-    card = db.get(Card, card_id)
-    if card is None or not card.avatar_path:
+    avatar_path = db.scalar(select(Card.avatar_path).where(Card.id == card_id))
+    if not avatar_path:
         return None
-    full_path = settings.data_dir / card.avatar_path
+    full_path = settings.data_dir / avatar_path
     if not full_path.exists():
         return None
     return full_path
@@ -905,18 +860,6 @@ def _generate_thumb_for_file(
                         return orig_path, "image/png"
         except Exception:
             return orig_path, "image/png"
-
-
-def _prewarm_avatar_thumb(settings: Settings, rel_path: str | None) -> None:
-    if not rel_path:
-        return
-    orig_path = settings.data_dir / rel_path
-    if not orig_path.is_file():
-        return
-    try:
-        _generate_thumb_for_file(settings, orig_path, width=480)
-    except Exception:
-        pass
 
 
 def get_or_create_avatar_thumb(

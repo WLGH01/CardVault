@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, defer, selectinload
 from app.core.config import Settings
 from app.db.models import Card, CardTag, Preset, SyncMapping, SyncTarget, Tag
 from app.schemas import DashboardStats, RatingBucket, SyncTargetStatus, TopTagStat
-from app.services.card_service import _fetch_card_counts, _fetch_version_counts, card_to_summary
+from app.services.card_service import _fetch_version_counts, card_to_summary
 from app.services.sync_service import _compute_target_status
 
 _DIR_SIZE_CACHE: dict[str, tuple[float, int]] = {}
@@ -161,12 +161,10 @@ def get_dashboard_stats(db: Session, settings: Settings) -> DashboardStats:
     )
     recent_ids = [c.id for c in recent_models]
     version_counts = _fetch_version_counts(db, recent_ids)
-    card_counts_map = _fetch_card_counts(db, recent_ids)
     recent_cards = [
         card_to_summary(
             card,
             version_count=version_counts.get(card.id, 1),
-            card_counts=card_counts_map.get(card.id),
         )
         for card in recent_models
     ]

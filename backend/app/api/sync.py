@@ -58,11 +58,15 @@ def rotate_sync_api_key(request: Request) -> dict[str, str]:
 
 @router.put("/targets/{target_type}", response_model=SyncTargetConfig)
 def configure_sync_target(
+    request: Request,
     target_type: SyncTargetType,
     payload: SyncTargetUpdate,
     db: Session = Depends(get_db),
 ) -> SyncTargetConfig:
-    return update_sync_target(db, target_type, payload)
+    result = update_sync_target(db, target_type, payload)
+    if target_type == "rphub":
+        request.app.state.reload_sync()
+    return result
 
 
 @router.post("/targets/{target_type}/test", response_model=SyncTestResponse)
@@ -142,7 +146,7 @@ def external_client_report(
 
 
 @router.post("/external/push-card", dependencies=[Depends(verify_api_key)])
-async def external_client_push_card(
+def external_client_push_card(
     request: Request,
     file: UploadFile = File(...),
     target_type: SyncTargetType = Form(default="sillytavern"),
@@ -150,7 +154,7 @@ async def external_client_push_card(
     tags: str = Form(default=""),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
-    raw_bytes = await file.read()
+    raw_bytes = file.file.read()
     parsed_tags = [t.strip() for t in tags.split(",") if t.strip()]
     try:
         return external_push_card(

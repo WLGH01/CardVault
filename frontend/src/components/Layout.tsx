@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, triggerAutoSync } from "@/api/client";
+import { api, SYNC_COMPLETED_EVENT } from "@/api/client";
 import { useTheme } from "@/contexts/ThemeContext";
 
 interface LayoutProps {
@@ -63,10 +63,38 @@ export function Layout({ children, trashCountOverride }: LayoutProps) {
   }, [trashCountOverride]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void triggerAutoSync({ cooldownMs: 8000 });
-    }, 250);
-    return () => window.clearTimeout(timer);
+    let revision: string | undefined;
+    let disposed = false;
+    let running = false;
+    const check = async () => {
+      if (document.hidden || running) return;
+      running = true;
+      try {
+        const result = await api.cardRevision();
+        if (!disposed && revision !== undefined && revision !== result.revision) {
+          window.dispatchEvent(new Event(SYNC_COMPLETED_EVENT));
+        }
+        revision = result.revision;
+      } catch {
+        // Retry on the next interval.
+      } finally {
+        running = false;
+      }
+    };
+    void check();
+    const events = new EventSource("/api/cards/events");
+    events.onmessage = () => {
+      if (!document.hidden) window.dispatchEvent(new Event(SYNC_COMPLETED_EVENT));
+    };
+    events.onopen = () => void check();
+    const timer = window.setInterval(check, 300000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      disposed = true;
+      events.close();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
   }, []);
 
   useEffect(() => {

@@ -198,3 +198,124 @@ def test_trash_count_and_deferred_card_counts(client):
     assert tc.get("/api/trash/count").json()["trash_count"] == 0
     tc.delete(f"/api/cards/{card_id}")
     assert tc.get("/api/trash/count").json()["trash_count"] == 1
+
+
+def test_duplicate_batch_retry_and_revision(client):
+    tc, _ = client
+    before = tc.get("/api/cards/revision").json()
+    data = {"name": "New", "description": "Original"}
+    files = [("files", ("one.json", json.dumps(data).encode(), "application/json")),
+             ("files", ("two.json", json.dumps(data, indent=2).encode(), "application/json"))]
+    result = tc.post("/api/cards/import", files=files).json()
+    assert (result["imported_count"], result["duplicate_count"], result["failed_count"]) == (1, 1, 0)
+    assert result["results"][1]["duplicate"]
+    after = tc.get("/api/cards/revision").json()
+    assert before != after
+    retry = tc.post("/api/cards/import", files=files).json()
+    assert retry["duplicate_count"] == 2
+    assert tc.get("/api/cards/revision").json() == after
+    assert tc.get("/api/cards").json()["total"] == 1
+
+
+def test_background_pull_without_ui(client, monkeypatch):
+    import time
+    import httpx
+
+    tc, _ = client
+    real_get = httpx.Client.get
+
+    def mock_get(self, url, **kwargs):
+        if url == "http://rp.test/api/sync/list":
+            return httpx.Response(200, json={"cards": [
+                {"remote_id": "rp-new", "name": "Auto", "card_data": {"name": "Auto"}}
+            ]})
+        return real_get(self, url, **kwargs)
+
+    async def offline_stream(*args, **kwargs):
+        import asyncio
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("app.services.background_sync._listen", offline_stream)
+    monkeypatch.setattr(httpx.Client, "get", mock_get)
+    tc.put("/api/sync/targets/rphub", json={"endpoint_url": "http://rp.test", "api_key": "test"})
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if tc.get("/api/cards").json()["total"]:
+            break
+        time.sleep(0.1)
+    assert tc.get("/api/cards").json()["items"][0]["name"] == "Auto"
+
+
+def test_concurrent_import(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tc, _ = client
+
+    def upload(_):
+        return tc.post("/api/cards/import", files={
+            "files": ("same.json", b'{"name":"same"}', "application/json")
+        }).json()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(upload, range(4)))
+    assert sum(row["imported_count"] for row in results) == 1
+    assert sum(row["duplicate_count"] for row in results) == 3
+
+
+def test_upgrade_existing_cards(tmp_path):
+    import sqlite3
+    from alembic import command
+    from alembic.config import Config
+    from app.core.config import BACKEND_DIR
+
+    path = tmp_path / "old.db"
+    config = Config(str(BACKEND_DIR / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
+    command.upgrade(config, "0003_add_card_hashes")
+    with sqlite3.connect(path) as conn:
+        conn.execute("""INSERT INTO cards
+            (id, name, description, creator, source_format, card_data, platform_support,
+             rating, file_size, is_deleted, created_at, updated_at)
+             VALUES ('old','A','','','json',?,'both',0,1,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                     (json.dumps({"name": "A", "description": "Original profile",
+                                  "alternate_greetings": ["hi"]}),))
+    command.upgrade(config, "head")
+    with sqlite3.connect(path) as conn:
+        content, body, counts = conn.execute("SELECT content_hash, body_hash, counts FROM cards").fetchone()
+        assert len(content) == len(body) == 64
+        assert json.loads(counts) == [0, 0, 1]
+
+
+def test_new_plugin_verifies_same_name_by_content(client):
+    tc, _ = client
+    headers = {"X-API-Key": "test-key"}
+    tc.post("/api/cards/import", files={"files": ("a.json", b'{"name":"A","description":"First"}')})
+    report = tc.post("/api/sync/external/report", headers=headers, json={
+        "verify_new_cards": True, "cards": [{"remote_id": "other.png", "name": "A"}]
+    })
+    assert report.json()["unmatched_remote_ids"] == ["other.png"]
+    result = tc.post("/api/sync/external/push-card", headers=headers,
+                     files={"file": ("other.json", b'{"name":"A","description":"Second"}')},
+                     data={"remote_id": "other.png"})
+    assert result.json()["imported"]
+    assert tc.get("/api/cards").json()["total"] == 2
+
+
+def test_st_directory_without_browser(tmp_path):
+    import time
+
+    folder = tmp_path / "characters"
+    folder.mkdir()
+    settings = Settings(data_dir=tmp_path / "vault", st_characters_dir=folder,
+                        rphub_poll_seconds=0, api_key="test-key")
+    with TestClient(create_app(settings)) as tc:
+        for n in (1, 2):
+            (folder / f"{n}.png").write_bytes(_make_large_noisy_png(30, 30, seed=n)
+                if n == 1 else embed_card_in_png(_make_large_noisy_png(30, 30, seed=n),
+                    {"name": "Other", "description": "Different profile"}))
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline and tc.get("/api/cards").json()["total"] < n:
+                time.sleep(0.1)
+            assert tc.get("/api/cards").json()["total"] == n
+        assert len(list(folder.glob("*.png"))) == 2

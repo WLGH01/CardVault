@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
+        env_ignore_empty=True,
         env_prefix="CARDVAULT_",
         env_file=".env",
         env_file_encoding="utf-8",
@@ -25,6 +26,8 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     data_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / "data")
     static_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / "frontend" / "dist")
+    rphub_poll_seconds: int = Field(default=900, ge=0)
+    st_characters_dir: Path | None = None
     port: int = 8000
     api_key: str = ""
     cors_origins: List[str] = Field(default_factory=lambda: ["*"])

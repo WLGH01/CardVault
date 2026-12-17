@@ -570,30 +570,13 @@ export function SyncCenterPage() {
           force: options?.force ?? false,
           cooldownMs: options?.cooldownMs ?? 8000,
         });
-        if (res && inFlightMutationsRef.current === 0) {
-          await refreshOverview();
-          if (
-            res.rphub.imported_count > 0 ||
-            res.rphub.removed_count > 0 ||
-            res.rphub.matched_count > 0
-          ) {
-            await loadVaultCards({ silent: true });
-          }
-        }
         return res;
       } finally {
         setAutoSyncing(false);
       }
     },
-    [refreshOverview, loadVaultCards],
+    [],
   );
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void runAutoSync({ cooldownMs: 8000 });
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [runAutoSync]);
 
   useEffect(() => {
     const onSynced = (evt: Event) => {
@@ -601,7 +584,7 @@ export function SyncCenterPage() {
       const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
       void refreshOverview();
       if (
-        detail &&
+        !detail ||
         (detail.rphub.imported_count > 0 ||
           detail.rphub.removed_count > 0 ||
           detail.rphub.matched_count > 0)
@@ -1029,7 +1012,7 @@ export function SyncCenterPage() {
       if (disposed) return;
       if (timerId !== null) window.clearTimeout(timerId);
       if (document.visibilityState !== "visible" || activeDrag !== null) return;
-      const delay = hasPendingSync ? 3000 : 15000;
+      const delay = hasPendingSync ? 5000 : 90000;
       timerId = window.setTimeout(async () => {
         if (
           !disposed &&
@@ -1047,7 +1030,6 @@ export function SyncCenterPage() {
       if (document.visibilityState === "visible") {
         if (inFlightMutationsRef.current === 0) {
           void refreshOverview();
-          void runAutoSync({ cooldownMs: 12000 });
         }
         schedule();
       } else if (timerId !== null) {
@@ -1063,7 +1045,7 @@ export function SyncCenterPage() {
       if (timerId !== null) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [hasPendingSync, activeDrag, refreshOverview, runAutoSync]);
+  }, [hasPendingSync, activeDrag, refreshOverview]);
 
   const filteredDeployed: SyncDeployedCard[] = useMemo(() => {
     const list = activeTarget === "sillytavern" ? stAllCards : rpAllCards;
@@ -1256,10 +1238,11 @@ export function SyncCenterPage() {
           <Button
             variant="secondary"
             onClick={() => {
-              void loadAll();
-              void runAutoSync({ force: true });
+              void runAutoSync({ force: true }).then((result) => {
+                if (!result) void loadAll();
+              });
             }}
-            disabled={loading}
+            disabled={loading || autoSyncing}
           >
             <RefreshCw className={`h-4 w-4 ${loading || autoSyncing ? "animate-spin" : ""}`} />
             {autoSyncing ? "同步中..." : "刷新"}
@@ -1867,7 +1850,7 @@ export function SyncCenterPage() {
               <div className="font-semibold text-amber-600 dark:text-amber-300">
                 SillyTavern 插件接入步骤：
               </div>
-              <div>1. 已自动安装到酒馆扩展目录 `Extensions/cardvault-sync`（刷新酒馆页面即可见）。</div>
+              <div>1. 将 st-extension 更新到酒馆扩展目录并刷新酒馆页面，开启自动轮询。</div>
               <div>
                 2. 在酒馆「扩展」面板展开 <strong>CardVault 中央仓库同步</strong>，填入 CardVault 访问地址与上方 <code>X-API-Key</code>。
               </div>

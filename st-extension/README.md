@@ -23,6 +23,8 @@ public/scripts/extensions/third-party/cardvault-sync/
 2. 在 SillyTavern 的 **扩展 -> CardVault 中央仓库同步** 面板中填入：
    - **CardVault 服务地址**：例如 `http://192.168.1.10:8000`
    - **X-API-Key 鉴权密钥**：粘贴刚才复制的密钥
-3. 点击 **测试连接**，随后可点击 **上报卡片与标签** 或开启自动轮询。
+3. 点击 **测试连接**，随后可点击 **上报卡片与标签** 或开启新增角色自动同步。
+
+0.5.0 监听酒馆创建、导入及复制事件，批量操作合并触发。默认每 60 秒检查指令和补漏，可在插件中调整为 10 到 300 秒。网页关闭时插件暂停，Unraid 可另行配置项目 README 所述的只读目录监听。
 
 > **跨域提示**：如果 SillyTavern 与 CardVault 不在同一主机/端口，CardVault 默认已开启 CORS (`*`)；若浏览器开启 HTTPS 而 CardVault 为 HTTP，建议通过同一反向代理提供 HTTPS 访问。

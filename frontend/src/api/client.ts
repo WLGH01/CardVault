@@ -104,6 +104,7 @@ export const api = {
 
   getTrashCount: () => request<{ trash_count: number }>("/api/trash/count"),
 
+  cardRevision: () => request<{ revision: string }>("/api/cards/revision"),
   listCards: (params: {
     platform_support?: string;
     deployed_to?: string;

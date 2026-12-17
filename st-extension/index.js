@@ -7,16 +7,18 @@ const DEFAULT_SETTINGS = Object.freeze({
   serverUrl: "http://127.0.0.1:8000",
   apiKey: "",
   autoPoll: true,
-  pollIntervalSec: 5,
+  pollIntervalSec: 60,
 });
 
 let pollTimer = null;
+let pendingAddition = false;
 let isSyncing = false;
 let visibilityListenerBound = false;
 let readyListenerBound = false;
 let stAppReady = false;
 let emptyPollCount = 0;
 let lastSyncedSignature = null;
+let lastReportTime = 0;
 
 async function runWithConcurrency(items, limit, worker) {
   const results = new Array(items.length);
@@ -48,7 +50,13 @@ function getSettings() {
       ctx.extensionSettings[MODULE_NAME][key] = val;
     }
   }
-  return ctx.extensionSettings[MODULE_NAME];
+  const settings = ctx.extensionSettings[MODULE_NAME];
+  if (!settings.eventSyncEnabled) {
+    if (Number(settings.pollIntervalSec) === 5) settings.pollIntervalSec = 60;
+    settings.eventSyncEnabled = true;
+    saveSettings();
+  }
+  return settings;
 }
 
 function saveSettings() {
@@ -102,7 +110,12 @@ function getStHeaders() {
   return { "Content-Type": "application/json" };
 }
 
-function extractCharacterTags(charObj, ctx) {
+function tagIndex(ctx) {
+  const tags = Array.isArray(ctx?.tags) ? ctx.tags : [];
+  return new Map(tags.filter((t) => t?.id !== undefined).map((t) => [String(t.id), t.name]));
+}
+
+function extractCharacterTags(charObj, ctx, tagById) {
   const tags = new Set();
   const inlineTags = charObj?.data?.tags || charObj?.tags;
   if (Array.isArray(inlineTags)) {
@@ -113,12 +126,6 @@ function extractCharacterTags(charObj, ctx) {
 
   // SillyTavern tag_map stores { [avatar]: [tagId, ...] } and ctx.tags stores [{ id, name }]
   const tagMap = ctx?.tagMap || ctx?.extensionSettings?.tag_map || {};
-  const allTagDefs = Array.isArray(ctx?.tags) ? ctx.tags : [];
-  const tagById = new Map(
-    allTagDefs
-      .filter((t) => t && t.id !== undefined)
-      .map((t) => [String(t.id), t.name]),
-  );
   const mappedIds = tagMap[charObj.avatar];
   if (Array.isArray(mappedIds)) {
     for (const tid of mappedIds) {
@@ -131,12 +138,13 @@ function extractCharacterTags(charObj, ctx) {
 
 function computeCharactersSignature(ctx) {
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const tagById = tagIndex(ctx);
   return characters
     .filter((c) => c && c.avatar && String(c.avatar).trim())
     .map((c) => {
       const avatar = String(c.avatar).trim();
       const name = String(c.name || "").trim();
-      const tags = extractCharacterTags(c, ctx).sort().join(",");
+      const tags = extractCharacterTags(c, ctx, tagById).sort().join(",");
       return `${avatar}\t${name}\t${tags}`;
     })
     .sort()
@@ -155,6 +163,7 @@ function canSendFullSnapshot(ctx) {
 async function reportLocalCharacters(options = {}) {
   const ctx = getContext();
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const tagById = tagIndex(ctx);
   const cards = characters
     .filter((c) => c && c.avatar && String(c.avatar).trim())
     .map((c) => {
@@ -164,12 +173,13 @@ async function reportLocalCharacters(options = {}) {
       return {
         remote_id: remoteId,
         name: (rawName || fallbackName).slice(0, 255),
-        tags: extractCharacterTags(c, ctx),
+        tags: extractCharacterTags(c, ctx, tagById),
       };
     });
   const payload = {
     target_type: "sillytavern",
     cards,
+    verify_new_cards: true,
     is_full_snapshot: Boolean(options.isFullSnapshot),
   };
 
@@ -231,6 +241,7 @@ async function refreshSillyTavernCharacters() {
 async function pushUnmatchedLocalCards(unmatchedAvatars) {
   const ctx = getContext();
   const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const tagById = tagIndex(ctx);
   let targets;
   if (Array.isArray(unmatchedAvatars)) {
     if (unmatchedAvatars.length === 0) {
@@ -247,18 +258,17 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
   let matched = 0;
   let completed = 0;
   const total = targets.length;
-  await runWithConcurrency(targets, 4, async (c) => {
+  let failures = 0;
+  const pushOne = async (c) => {
     const avatarFile = String(c.avatar);
     const pngResp = await fetch(`/characters/${encodeURIComponent(avatarFile)}`, {
       headers: getStHeaders(),
     });
     if (!pngResp.ok) {
-      appendLog(`跳过读取本地卡片 ${avatarFile}: HTTP ${pngResp.status}`);
-      completed += 1;
-      return;
+      throw new Error(`读取 ${avatarFile} 失败 HTTP ${pngResp.status}`);
     }
     const blob = await pngResp.blob();
-    const tags = extractCharacterTags(c, ctx);
+    const tags = extractCharacterTags(c, ctx, tagById);
 
     const form = new FormData();
     form.append("file", blob, avatarFile);
@@ -276,9 +286,18 @@ async function pushUnmatchedLocalCards(unmatchedAvatars) {
     } else {
       imported += 1;
     }
+  };
+  await runWithConcurrency(targets, 4, async (c) => {
+    try {
+      await pushOne(c);
+    } catch (err) {
+      failures += 1;
+      appendLog(String(err));
+    }
     completed += 1;
     setStatus(`推送进度 ${completed}/${total}...`);
   });
+  if (failures) throw new Error(`${failures} 张卡片推送失败，将在下次轮询重试`);
   appendLog(`推送完成：新入库 ${imported} 张，已去重匹配 ${matched} 张`);
 }
 
@@ -305,9 +324,9 @@ function scheduleNextPoll(delayOverrideMs = null) {
   clearPollTimer();
   const s = getSettings();
   if (!s.autoPoll) return;
-  const baseMs = Math.max(3, Number(s.pollIntervalSec) || 5) * 1000;
+  const baseMs = Math.max(10, Number(s.pollIntervalSec) || 60) * 1000;
   let delayMs = delayOverrideMs !== null ? delayOverrideMs : baseMs;
-  if (typeof document !== "undefined" && document.hidden) {
+  if (delayOverrideMs === null && typeof document !== "undefined" && document.hidden) {
     delayMs = Math.max(baseMs, 30000);
   }
   pollTimer = setTimeout(() => {
@@ -323,6 +342,7 @@ async function pollAndExecuteCommands() {
     return;
   }
 
+  pendingAddition = false;
   isSyncing = true;
   let hadCommands = false;
   let didPullAll = false;
@@ -380,11 +400,13 @@ async function pollAndExecuteCommands() {
             needReload = true;
           } else if (cmd.action === "pull_all") {
             const ctxNow = getContext();
+            const sentSignature = computeCharactersSignature(ctxNow);
             const report = await reportLocalCharacters({ isFullSnapshot: canSendFullSnapshot(ctxNow) });
             if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
               await pushUnmatchedLocalCards(report.unmatched_remote_ids);
             }
-            lastSyncedSignature = computeCharactersSignature(getContext());
+            lastSyncedSignature = sentSignature;
+            lastReportTime = Date.now();
             didPullAll = true;
             await ackCommand(cmd.id, "completed");
           } else {
@@ -399,7 +421,6 @@ async function pollAndExecuteCommands() {
 
       if (needReload) {
         await refreshSillyTavernCharacters();
-        lastSyncedSignature = computeCharactersSignature(getContext());
       }
       setStatus(`在线 · 同步完成 ${new Date().toLocaleTimeString()}`);
     }
@@ -410,16 +431,18 @@ async function pollAndExecuteCommands() {
       const currentSig = computeCharactersSignature(ctxNow);
       if (currentSig.length > 0) {
         stAppReady = true;
+        emptyPollCount = 0;
       } else {
         emptyPollCount += 1;
       }
       const ready = currentSig.length > 0 || (stAppReady && emptyPollCount >= 2);
-      if (ready && currentSig !== lastSyncedSignature) {
+      if (ready && (currentSig !== lastSyncedSignature || Date.now() - lastReportTime > 900000)) {
         const report = await reportLocalCharacters({ isFullSnapshot: true });
         if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
           await pushUnmatchedLocalCards(report.unmatched_remote_ids);
         }
-        lastSyncedSignature = computeCharactersSignature(getContext());
+        lastSyncedSignature = currentSig;
+        lastReportTime = Date.now();
         setStatus(`在线 · 自动同步完成 ${new Date().toLocaleTimeString()}`);
       }
     }
@@ -428,19 +451,26 @@ async function pollAndExecuteCommands() {
     setStatus(`连接异常: ${msg}`);
   } finally {
     isSyncing = false;
-    scheduleNextPoll(hadCommands ? 1500 : null);
+    scheduleNextPoll(pendingAddition ? 750 : hadCommands ? 1500 : null);
   }
 }
 
 function restartPollingTimer() {
   clearPollTimer();
+  lastSyncedSignature = null;
   const ctx = getContext();
   if (!readyListenerBound && ctx?.eventSource && ctx?.eventTypes?.APP_READY) {
     readyListenerBound = true;
     ctx.eventSource.on(ctx.eventTypes.APP_READY, () => {
       stAppReady = true;
-      void pollAndExecuteCommands();
+      if (getSettings().autoPoll) void pollAndExecuteCommands();
     });
+    for (const event of new Set([ctx.eventTypes.CHARACTER_CREATED, ctx.eventTypes.CHARACTER_IMPORTED, ctx.eventTypes.CHARACTER_DUPLICATED])) {
+      if (event) ctx.eventSource.on(event, () => {
+        pendingAddition = true;
+        scheduleNextPoll(750);
+      });
+    }
   }
   if (typeof document !== "undefined" && !visibilityListenerBound) {
     visibilityListenerBound = true;
@@ -485,11 +515,11 @@ function mountSettingsUi() {
         <div class="cv-row">
           <label class="checkbox_label">
             <input id="cv_auto_poll" type="checkbox" />
-            <span>开启自动轮询同步</span>
+            <span>新增角色自动同步</span>
           </label>
           <div class="cv-poll-interval">
-            <label class="cv-label" style="margin:0;">间隔(秒)</label>
-            <input id="cv_poll_sec" type="number" min="3" max="300" class="text_pole" style="width:72px;" />
+            <label class="cv-label" style="margin:0;">指令检查与补漏间隔（秒）</label>
+            <input id="cv_poll_sec" type="number" min="10" max="300" class="text_pole" style="width:72px;" />
           </div>
         </div>
         <div class="cv-btn-grid">
@@ -528,9 +558,10 @@ function mountSettingsUi() {
     s.autoPoll = autoPollInput.checked;
     saveSettings();
     restartPollingTimer();
+    if (s.autoPoll) void pollAndExecuteCommands();
   });
   pollSecInput.addEventListener("change", () => {
-    s.pollIntervalSec = Math.max(3, Number(pollSecInput.value) || 5);
+    s.pollIntervalSec = Math.min(300, Math.max(10, Number(pollSecInput.value) || 60));
     pollSecInput.value = String(s.pollIntervalSec);
     saveSettings();
     restartPollingTimer();
@@ -570,10 +601,16 @@ function mountSettingsUi() {
   });
 }
 
+function initializeCardVault() {
+  mountSettingsUi();
+  restartPollingTimer();
+  if (getSettings().autoPoll) void pollAndExecuteCommands();
+}
+
 if (typeof globalThis.jQuery === "function") {
-  globalThis.jQuery(() => {
-    mountSettingsUi();
-    restartPollingTimer();
-    void pollAndExecuteCommands();
-  });
+  globalThis.jQuery(initializeCardVault);
+} else if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initializeCardVault, { once: true });
+} else {
+  initializeCardVault();
 }

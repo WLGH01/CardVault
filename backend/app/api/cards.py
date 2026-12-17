@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.db.models import Card
 from app.schemas import (
     BatchActionResponse,
     BatchImportResponse,
@@ -66,7 +69,7 @@ def list_vault_cards(
 
 
 @router.post("/import", response_model=BatchImportResponse)
-async def import_cards(
+def import_cards(
     request: Request,
     files: list[UploadFile] = File(...),
     platform_support: str = Form(default="both"),
@@ -79,7 +82,7 @@ async def import_cards(
     failed_count = 0
 
     for upload in files:
-        raw_bytes = await upload.read()
+        raw_bytes = upload.file.read()
         res = import_card_file(
             db,
             request.app.state.settings,
@@ -89,16 +92,49 @@ async def import_cards(
             extra_tags=parsed_extra_tags,
         )
         results.append(res)
+        if res.duplicate:
+            continue
         if res.success:
             imported_count += 1
         else:
             failed_count += 1
 
     return BatchImportResponse(
+        duplicate_count=sum(r.duplicate for r in results),
         imported_count=imported_count,
         failed_count=failed_count,
         results=results,
     )
+
+
+@router.get("/events")
+async def card_events(request: Request):
+    async def stream():
+        signal = asyncio.Event()
+        subscribers = request.app.state.card_subscribers
+        subscribers.add(signal)
+        try:
+            yield ": ready\n\n"
+            while True:
+                try:
+                    await asyncio.wait_for(signal.wait(), 25)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                await asyncio.sleep(0.8)
+                signal.clear()
+                yield "data: changed\n\n"
+        finally:
+            subscribers.discard(signal)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@router.get("/revision")
+def card_revision(db: Session = Depends(get_db)) -> dict[str, str]:
+    latest = db.scalar(select(func.max(Card.updated_at)))
+    return {"revision": latest.isoformat() if latest else ""}
 
 
 @router.get("/{card_id}", response_model=CardDetail)

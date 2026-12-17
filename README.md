@@ -64,3 +64,12 @@ docker run -d --name cardvault -p 8000:8000 \
 docker compose up -d --build
 ```
 Unraid 建议将容器内 `/app/data` 映射至 `/mnt/user/appdata/cardvault`，默认端口 `8000`。
+
+
+## 自动同步与导入去重
+
+- 在同步中心配置 RP-Hub 地址和同步密钥。两端更新后，后端通过 /api/sync/events 接收新卡通知，同批 ID 合并拉取。连接建立、断线重连和每 15 分钟进行全量核对，超过 100 张的大批次也走全量。旧版 RP-Hub 仍可定时和手动同步。CARDVAULT_RPHUB_POLL_SECONDS 可设置补漏间隔，最短 60 秒，0 关闭 RP-Hub 自动同步。反向代理需支持 SSE 并关闭缓冲。无需配置反向回调地址。
+- 更新 [酒馆插件](st-extension/README.md) 至 0.5.0，开启新增角色自动同步。酒馆页面打开时，创建和导入事件会触发同步。默认每 60 秒检查部署指令和遗漏变动，每 15 分钟核对一次上报列表。首次更新会把旧版默认 5 秒改为 60 秒。
+- Unraid 可选只读监听。将**单个酒馆用户**的 characters 目录以只读方式挂载到 CardVault 的 /st-characters，并设置 CARDVAULT_ST_CHARACTERS_DIR=/st-characters。参见 docker-compose.yml 中的注释示例。启动会补导入未映射 PNG，之后监听新增文件，酒馆网页关闭也有效。挂载前请确认路径、读取权限和目标用户，避免将整个酒馆数据目录共享给仓库。此方式只负责入库，部署、删除指令及酒馆独立标签仍依赖插件。
+- 已打开的仓库页面通过 /api/cards/events 接收入库通知。页面重新可见时及每 5 分钟核对一次本地更新时间。
+- 手动导入按原文件或标准化卡片内容去重。同步还会核对远端标识和正文，改名后正文相同的卡可能匹配已有卡。已有重复记录不会自动删除，首次升级会为旧卡建立索引和统计数据。

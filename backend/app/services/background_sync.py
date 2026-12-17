@@ -1,0 +1,201 @@
+"""Server-side new-card notifications, independent of the CardVault web UI."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+from itertools import chain
+from pathlib import Path
+
+import httpx
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
+from watchfiles import Change, awatch
+
+from app.core.config import Settings
+from app.db.database import get_session_factory
+from app.db.models import Card, SyncMapping, SyncTarget
+from app.services.sync_service import external_push_card, pull_from_target
+
+log = logging.getLogger(__name__)
+
+
+def _target():
+    with get_session_factory()() as db:
+        return db.execute(
+            select(SyncTarget.endpoint_url, SyncTarget.api_key).where(SyncTarget.type == "rphub")
+        ).first()
+
+
+def _pull(settings: Settings, ids: list[str] | None):
+    with get_session_factory()(expire_on_commit=False) as db:
+        with httpx.Client(timeout=httpx.Timeout(15, connect=3)) as client:
+            pull_from_target(db, settings, "rphub", http_client=client, remote_ids=ids)
+
+
+async def _listen(url: str, key: str, queue: asyncio.Queue):
+    """Subscribe before requesting a snapshot so concurrent imports aren't lost."""
+    retry = 10
+    async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=3)) as client:
+        while True:
+            try:
+                async with client.stream("GET", url + "/api/sync/events",
+                                         headers={"X-API-Key": key}) as response:
+                    if response.status_code in (401, 403, 404, 405) or (
+                        response.is_success and "text/event-stream" not in response.headers.get("content-type", "")
+                    ):
+                        # Retry after an upgrade without holding a response open.
+                        await response.aclose()
+                        await asyncio.sleep(900)
+                        continue
+                    response.raise_for_status()
+                    queue.put_nowait(None)
+                    async for line in response.aiter_lines():
+                        if line.startswith("data:"):
+                            added = json.loads(line[5:]).get("added")
+                            if isinstance(added, list) and added:
+                                queue.put_nowait([x for x in added if isinstance(x, str) and x])
+                        elif line.startswith(": keepalive"):
+                            retry = 10
+            except (httpx.HTTPError, ValueError, AttributeError):
+                log.warning("RP-Hub event stream interrupted, retrying in %ss", retry)
+            await asyncio.sleep(retry)
+            retry = min(300, retry * 2)
+
+
+async def _run_rphub(settings: Settings, changed: asyncio.Event, queue: asyncio.Queue):
+    while True:
+        changed.clear()
+        listener = None
+        try:
+            target = await asyncio.to_thread(_target)
+            if not target or not target.endpoint_url:
+                await changed.wait()
+                continue
+            while not queue.empty():
+                queue.get_nowait()
+            listener = asyncio.create_task(_listen(target.endpoint_url, target.api_key, queue))
+            # A connection failure must not delay the initial catch-up.
+            deadline = asyncio.get_running_loop().time() + 3
+            while not changed.is_set():
+                remaining = deadline - asyncio.get_running_loop().time()
+                try:
+                    first = await asyncio.wait_for(queue.get(), max(0, remaining))
+                    if changed.is_set():
+                        break
+                except asyncio.TimeoutError:
+                    first = None
+                await asyncio.sleep(0.6)
+                if changed.is_set():
+                    break
+                full = first is None
+                ids = set(first or [])
+                while not queue.empty():
+                    batch = queue.get_nowait()
+                    full |= batch is None
+                    ids.update(batch or [])
+                if full or len(ids) > 100:
+                    await asyncio.to_thread(_pull, settings, None)
+                    deadline = asyncio.get_running_loop().time() + max(60, settings.rphub_poll_seconds)
+                elif ids:
+                    await asyncio.to_thread(_pull, settings, sorted(ids))
+        except Exception:
+            log.exception("RP-Hub background sync failed")
+            await asyncio.sleep(30)
+        finally:
+            if listener:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+
+
+def _import_st_files(settings: Settings, paths: set[Path]):
+    with get_session_factory()() as db:
+        known = set(db.scalars(
+            select(SyncMapping.remote_id).join(SyncTarget).where(SyncTarget.type == "sillytavern")
+        ))
+        for path in sorted(paths):
+            if path.name in known or path.suffix.lower() != ".png" or path.is_symlink():
+                continue
+            try:
+                if path.is_file():
+                    external_push_card(db, settings, target_type="sillytavern", filename=path.name,
+                                       raw_bytes=path.read_bytes(), remote_id=path.name, extra_tags=[])
+            except Exception:
+                db.rollback()
+                log.exception("Could not import SillyTavern card %s", path.name)
+
+
+async def _watch_st(settings: Settings, folder: Path):
+    while True:
+        try:
+            initial = True
+            async for changes in awatch(folder, recursive=False, debounce=800, step=250,
+                                        yield_on_timeout=True, rust_timeout=1000):
+                # Register the watch before scanning for additions while offline.
+                if initial:
+                    paths = await asyncio.to_thread(lambda: set(folder.iterdir()))
+                    initial = False
+                else:
+                    paths = {Path(name) for change, name in changes if change != Change.deleted}
+                if paths:
+                    await asyncio.to_thread(_import_st_files, settings, paths)
+        except Exception:
+            log.exception("SillyTavern directory watch failed")
+            await asyncio.sleep(60)
+
+
+@asynccontextmanager
+async def background_sync(settings: Settings):
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    queue = asyncio.Queue()
+
+    def reload_target():
+        if not settings.rphub_poll_seconds:
+            return
+        changed.set()
+        queue.put_nowait(None)
+
+    tasks = []
+    if settings.rphub_poll_seconds:
+        tasks.append(asyncio.create_task(_run_rphub(settings, changed, queue)))
+    if settings.st_characters_dir:
+        tasks.append(asyncio.create_task(_watch_st(settings, settings.st_characters_dir)))
+    try:
+        yield lambda: loop.call_soon_threadsafe(reload_target)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def card_notifications():
+    """Notify connected tabs only after the transaction is visible to readers."""
+    loop = asyncio.get_running_loop()
+    subscribers: set[asyncio.Event] = set()
+
+    def wake():
+        for signal in subscribers:
+            signal.set()
+
+    def record(db, flush_context):
+        if any(isinstance(row, (Card, SyncMapping)) for row in chain(db.new, db.deleted)):
+            db.info["notify_cards"] = True
+
+    def committed(db):
+        if db.info.pop("notify_cards", False):
+            loop.call_soon_threadsafe(wake)
+
+    def rollback(db):
+        db.info.pop("notify_cards", None)
+
+    listeners = [("after_flush", record), ("after_commit", committed), ("after_rollback", rollback)]
+    for name, callback in listeners:
+        event.listen(Session, name, callback)
+    try:
+        yield subscribers
+    finally:
+        for name, callback in listeners:
+            event.remove(Session, name, callback)
