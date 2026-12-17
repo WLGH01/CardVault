@@ -273,6 +273,8 @@ SyncTargetType = Literal["sillytavern", "rphub"]
 
 
 class SyncTargetConfig(BaseModel):
+    inventory_at: datetime | None = None
+    directory_sync: bool = False
     id: str
     type: SyncTargetType
     name: str

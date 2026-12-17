@@ -319,3 +319,15 @@ def test_st_directory_without_browser(tmp_path):
                 time.sleep(0.1)
             assert tc.get("/api/cards").json()["total"] == n
         assert len(list(folder.glob("*.png"))) == 2
+        (folder / "1.png").unlink()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            rows = tc.get("/api/sync/overview").json()["sillytavern_cards"]
+            if len(rows) == 1:
+                break
+            time.sleep(0.1)
+        assert [row["remote_id"] for row in rows] == ["2.png"]
+        (folder / "2.png").unlink()
+        tc.post("/api/sync/auto-sync").raise_for_status()
+        assert not tc.get("/api/sync/overview").json()["sillytavern_cards"]
+        assert tc.get("/api/cards").json()["total"] == 2

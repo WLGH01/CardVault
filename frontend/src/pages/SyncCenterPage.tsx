@@ -41,7 +41,6 @@ import {
 import { SYNC_COMPLETED_EVENT, api, formatDateTime, getThumbUrl, triggerAutoSync } from "@/api/client";
 import type {
   CardSummary,
-  SyncAutoResponse,
   SyncDeployedCard,
   SyncOverviewResponse,
   SyncTargetConfig,
@@ -77,7 +76,7 @@ interface SyncPosterTileProps {
   card: CardSummary;
   checked: boolean;
   thumbWidth: 240 | 480;
-  syncState?: "synced" | "pending";
+  syncState?: "synced" | "pending" | "cached";
   onToggleSelect: (id: string) => void;
   onQuickDeploy?: (id: string) => void;
   onQuickRemove?: (id: string) => void;
@@ -180,7 +179,7 @@ const SyncPosterTile = memo(function SyncPosterTile({
                 : "bg-amber-500/90 text-slate-950"
             } group-hover:hidden`}
           >
-            {syncState === "synced" ? "已同步" : "待同步"}
+            {syncState === "synced" ? "已部署" : syncState === "cached" ? "上次记录" : "等待部署"}
           </span>
         )}
 
@@ -440,6 +439,8 @@ export function SyncCenterPage() {
   const inFlightMutationsRef = useRef(0);
   const prevDeployedSigRef = useRef<string | null>(null);
   const overviewLoadedRef = useRef(false);
+  const overviewRequest = useRef(0);
+  const [checkFailed, setCheckFailed] = useState(false);
 
   overviewRef.current = overview;
   vaultCardsRef.current = vaultCards;
@@ -456,6 +457,7 @@ export function SyncCenterPage() {
       if (next === activeTarget) return;
       setSlideDir(next === "rphub" ? 1 : -1);
       setActiveTarget(next);
+      setDeployedFilter("");
       setDeployedVisibleCount(60);
     },
     [activeTarget],
@@ -482,11 +484,12 @@ export function SyncCenterPage() {
   }, [isFullscreen, removeModal, configModalTarget]);
 
   const refreshOverview = useCallback(async () => {
+    const request = ++overviewRequest.current;
     try {
       const ov = await api.getSyncOverview();
-      setOverview(ov);
+      if (request === overviewRequest.current) setOverview(ov);
     } catch {
-      // silent background refresh error
+      if (request === overviewRequest.current) setCheckFailed(true);
     }
   }, []);
 
@@ -522,6 +525,7 @@ export function SyncCenterPage() {
       if (!silent) {
         setLoading(true);
       }
+      const request = ++overviewRequest.current;
       try {
         const [ov, vc] = await Promise.all([
           api.getSyncOverview(),
@@ -533,7 +537,7 @@ export function SyncCenterPage() {
             page_size: 60,
           }),
         ]);
-        setOverview(ov);
+        if (request === overviewRequest.current) setOverview(ov);
         overviewLoadedRef.current = true;
         setVaultCards(vc.items);
         setVaultTotal(vc.total);
@@ -570,6 +574,7 @@ export function SyncCenterPage() {
           force: options?.force ?? false,
           cooldownMs: options?.cooldownMs ?? 8000,
         });
+        if (res || options?.force) setCheckFailed(!res);
         return res;
       } finally {
         setAutoSyncing(false);
@@ -578,23 +583,21 @@ export function SyncCenterPage() {
     [],
   );
 
+  const overviewReady = overview !== null;
   useEffect(() => {
-    const onSynced = (evt: Event) => {
-      if (inFlightMutationsRef.current > 0) return;
-      const detail = (evt as CustomEvent<SyncAutoResponse>).detail;
-      void refreshOverview();
-      if (
-        !detail ||
-        (detail.rphub.imported_count > 0 ||
-          detail.rphub.removed_count > 0 ||
-          detail.rphub.matched_count > 0)
-      ) {
-        void loadVaultCards({ silent: true });
-      }
+    if (!overviewReady || document.hidden) return;
+    // Show cached results immediately, then verify both inventories independently of filters.
+    const timer = window.setTimeout(() => void runAutoSync({ cooldownMs: 5000 }), 120);
+    return () => window.clearTimeout(timer);
+  }, [overviewReady, activeTarget, runAutoSync]);
+
+  useEffect(() => {
+    const onSynced = () => {
+      if (!inFlightMutationsRef.current) void refreshOverview();
     };
     window.addEventListener(SYNC_COMPLETED_EVENT, onSynced);
     return () => window.removeEventListener(SYNC_COMPLETED_EVENT, onSynced);
-  }, [refreshOverview, loadVaultCards]);
+  }, [refreshOverview]);
 
   const loadMoreVault = useCallback(async () => {
     if (loadingMore || vaultCards.length >= vaultTotal) return;
@@ -788,40 +791,8 @@ export function SyncCenterPage() {
     if (!removeModal) return;
     const { target, cardIds } = removeModal;
     const trashFlag = alsoTrash;
-    const idSet = new Set(cardIds);
-    const listKey = target === "sillytavern" ? "sillytavern_cards" : "rphub_cards";
-    const removedFromVaultCount = trashFlag
-      ? vaultCardsRef.current.filter((c) => idSet.has(c.id)).length
-      : 0;
-
     inFlightMutationsRef.current += 1;
     setRemoving(true);
-    // Optimistically remove from overview & vault badges
-    setOverview((prev) => {
-      if (!prev) return prev;
-      const nextList = prev[listKey].filter((item) => !idSet.has(item.card_id));
-      return {
-        ...prev,
-        [listKey]: nextList,
-        targets: prev.targets.map((t) =>
-          t.type === target ? { ...t, deployed_count: nextList.length } : t,
-        ),
-      };
-    });
-    if (trashFlag) {
-      setVaultCards((prev) => prev.filter((c) => !idSet.has(c.id)));
-      if (removedFromVaultCount > 0) {
-        setVaultTotal((prev) => Math.max(0, prev - removedFromVaultCount));
-      }
-    } else {
-      setVaultCards((prev) =>
-        prev.map((c) =>
-          idSet.has(c.id)
-            ? { ...c, deployed_targets: c.deployed_targets.filter((t) => t !== target) }
-            : c,
-        ),
-      );
-    }
     setRemoveModal(null);
     setAlsoTrash(false);
     setSelectedST(new Set());
@@ -830,14 +801,11 @@ export function SyncCenterPage() {
     try {
       const res = await api.removeDeployedCards(target, cardIds, trashFlag);
       notify(
-        `已从客户端移除 ${res.removed_count} 张卡片${
+        `${res.mode === "queued" ? "已提交移除指令，等待酒馆确认" : "已从客户端移除"} ${res.removed_count} 张卡片${
           res.trashed_count > 0 ? `，并移入仓库回收站 ${res.trashed_count} 张` : ""
         }`,
       );
-      await refreshOverview();
-      if (onlyUndeployed && !trashFlag) {
-        await loadVaultCards({ silent: true });
-      }
+      await Promise.all([refreshOverview(), loadVaultCards({ silent: true })]);
     } catch (err) {
       await Promise.all([refreshOverview(), loadVaultCards({ silent: true })]);
       notify(err instanceof Error ? err.message : "移除失败", "error");
@@ -1030,6 +998,7 @@ export function SyncCenterPage() {
       if (document.visibilityState === "visible") {
         if (inFlightMutationsRef.current === 0) {
           void refreshOverview();
+          void runAutoSync({ cooldownMs: 15000 });
         }
         schedule();
       } else if (timerId !== null) {
@@ -1045,7 +1014,7 @@ export function SyncCenterPage() {
       if (timerId !== null) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [hasPendingSync, activeDrag, refreshOverview]);
+  }, [hasPendingSync, activeDrag, refreshOverview, runAutoSync]);
 
   const filteredDeployed: SyncDeployedCard[] = useMemo(() => {
     const list = activeTarget === "sillytavern" ? stAllCards : rpAllCards;
@@ -1091,7 +1060,7 @@ export function SyncCenterPage() {
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [visibleDeployed.length, filteredDeployed.length]);
+  }, [activeTarget, loading, visibleDeployed.length, filteredDeployed.length]);
 
   const handleToggleVault = useCallback(
     (id: string) => toggleInSet(setSelectedVault, id),
@@ -1139,6 +1108,7 @@ export function SyncCenterPage() {
 
   const statusBadge = (cfg: SyncTargetConfig | undefined) => {
     if (!cfg) return <Badge tone="neutral">未知</Badge>;
+    if (cfg.directory_sync && cfg.status === "online") return <Badge tone="emerald">目录监听</Badge>;
     if (cfg.status === "online") return <Badge tone="emerald">在线</Badge>;
     if (cfg.status === "error") return <Badge tone="rose">连接异常</Badge>;
     return <Badge tone="neutral">离线</Badge>;
@@ -1151,6 +1121,7 @@ export function SyncCenterPage() {
   const stConfig = targetByType("sillytavern");
   const rpConfig = targetByType("rphub");
   const activeCfg = activeTarget === "sillytavern" ? stConfig : rpConfig;
+  const cached = checkFailed || activeCfg?.status !== "online";
   const activeTitle =
     activeTarget === "sillytavern" ? "SillyTavern 已部署区" : "RP-Hub 已部署区";
   const activeAccent: "amber" | "cyan" =
@@ -1419,7 +1390,7 @@ export function SyncCenterPage() {
                 <DroppableTargetTab
                   targetType="sillytavern"
                   label="SillyTavern 已部署区"
-                  count={stAllCards.length}
+                  count={stAllCards.filter((item) => item.sync_state === "synced").length}
                   status={stConfig?.status}
                   isActive={activeTarget === "sillytavern"}
                   accent="amber"
@@ -1428,7 +1399,7 @@ export function SyncCenterPage() {
                 <DroppableTargetTab
                   targetType="rphub"
                   label="RP-Hub 已部署区"
-                  count={rpAllCards.length}
+                  count={rpAllCards.filter((item) => item.sync_state === "synced").length}
                   status={rpConfig?.status}
                   isActive={activeTarget === "rphub"}
                   accent="cyan"
@@ -1441,7 +1412,10 @@ export function SyncCenterPage() {
                 <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
                   {statusBadge(activeCfg)}
                   <span>
-                    最后同步: {formatDateTime(activeCfg?.last_sync_at ?? null)}
+                    {autoSyncing ? "正在核对两端清单…" : cached ? "当前显示缓存" : "最近核对"}
+                    {!autoSyncing && (activeCfg?.inventory_at
+                      ? " · " + formatDateTime(activeCfg.inventory_at)
+                      : " · 尚未核对完整清单")}
                   </span>
                   {activeCfg && activeCfg.pending_commands > 0 && (
                     <>
@@ -1610,7 +1584,7 @@ export function SyncCenterPage() {
                 >
                   {filteredDeployed.length === 0 ? (
                     <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line-strong p-6 text-center text-xs text-ink-muted">
-                      从左侧仓库拖入角色卡到此处，或点选后点击推送按钮
+                      {deployedFilter ? "没有符合筛选条件的卡片" : autoSyncing ? "正在核对远端清单…" : cached ? "暂无缓存，连接成功后将更新清单" : "暂无部署记录，可从左侧仓库拖入角色卡"}
                     </div>
                   ) : (
                     <div className="space-y-3">
@@ -1623,7 +1597,7 @@ export function SyncCenterPage() {
                             card={item.card}
                             checked={activeSelectedSet.has(item.card_id)}
                             thumbWidth={tileSize === "standard" ? 240 : 480}
-                            syncState={item.sync_state}
+                            syncState={cached && item.sync_state === "synced" ? "cached" : item.sync_state}
                             onToggleSelect={handleToggleDeployed}
                             onQuickRemove={handleQuickRemove}
                             onOpenEditor={openEditor}

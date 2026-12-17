@@ -399,9 +399,13 @@ async function pollAndExecuteCommands() {
             appendLog(`已从酒馆移除卡片: ${cmd.remote_id}`);
             needReload = true;
           } else if (cmd.action === "pull_all") {
+            await refreshSillyTavernCharacters();
+            needReload = false;
             const ctxNow = getContext();
             const sentSignature = computeCharactersSignature(ctxNow);
-            const report = await reportLocalCharacters({ isFullSnapshot: canSendFullSnapshot(ctxNow) });
+            const confirmedEmpty = stAppReady && typeof ctxNow?.getCharacters === "function"
+              && Array.isArray(ctxNow.characters) && ctxNow.characters.length === 0;
+            const report = await reportLocalCharacters({ isFullSnapshot: confirmedEmpty || canSendFullSnapshot(ctxNow) });
             if (Array.isArray(report.unmatched_remote_ids) && report.unmatched_remote_ids.length > 0) {
               await pushUnmatchedLocalCards(report.unmatched_remote_ids);
             }
@@ -434,6 +438,7 @@ async function pollAndExecuteCommands() {
         emptyPollCount = 0;
       } else {
         emptyPollCount += 1;
+        if (stAppReady && emptyPollCount === 1 && lastSyncedSignature) pendingAddition = true;
       }
       const ready = currentSig.length > 0 || (stAppReady && emptyPollCount >= 2);
       if (ready && (currentSig !== lastSyncedSignature || Date.now() - lastReportTime > 900000)) {
@@ -455,7 +460,44 @@ async function pollAndExecuteCommands() {
   }
 }
 
+let commandStream;
+let reconnectTimer;
+
+function watchCommands() {
+  clearTimeout(reconnectTimer);
+  commandStream?.abort();
+  const settings = getSettings();
+  if (!settings.autoPoll || !settings.apiKey || !settings.serverUrl || typeof AbortController === "undefined") return;
+  const controller = new AbortController();
+  commandStream = controller;
+  const listen = async () => {
+    try {
+      const response = await vaultFetch("/api/sync/external/events", { signal: controller.signal });
+      if (!response.headers.get("content-type")?.includes("text/event-stream")) return;
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += value.replaceAll("\r", "");
+        const messages = buffer.split("\n\n");
+        buffer = messages.pop();
+        if (messages.some(msg => msg.includes("data: changed"))) {
+          pendingAddition = true;
+          scheduleNextPoll(100);
+        }
+      }
+    } catch {
+      // Existing command polling covers older servers and network interruptions.
+    } finally {
+      if (!controller.signal.aborted) reconnectTimer = setTimeout(listen, 60000);
+    }
+  };
+  reconnectTimer = setTimeout(listen, 600);
+}
+
 function restartPollingTimer() {
+  watchCommands();
   clearPollTimer();
   lastSyncedSignature = null;
   const ctx = getContext();
@@ -465,7 +507,7 @@ function restartPollingTimer() {
       stAppReady = true;
       if (getSettings().autoPoll) void pollAndExecuteCommands();
     });
-    for (const event of new Set([ctx.eventTypes.CHARACTER_CREATED, ctx.eventTypes.CHARACTER_IMPORTED, ctx.eventTypes.CHARACTER_DUPLICATED])) {
+    for (const event of new Set([ctx.eventTypes.CHARACTER_CREATED, ctx.eventTypes.CHARACTER_IMPORTED, ctx.eventTypes.CHARACTER_DUPLICATED, ctx.eventTypes.CHARACTER_DELETED, ctx.eventTypes.CHARACTER_RENAMED])) {
       if (event) ctx.eventSource.on(event, () => {
         pendingAddition = true;
         scheduleNextPoll(750);

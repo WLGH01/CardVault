@@ -141,6 +141,7 @@ class SyncTarget(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     endpoint_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     api_key: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    inventory_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="offline")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -189,6 +190,7 @@ class SyncMapping(Base):
         String(36), ForeignKey("sync_targets.id", ondelete="CASCADE"), nullable=False, index=True
     )
     remote_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    remote_name: Mapped[str | None] = mapped_column(String(255))
     synced_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 

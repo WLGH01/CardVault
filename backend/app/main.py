@@ -42,7 +42,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         Base.metadata.create_all(bind=engine)
         app.state.settings = settings
         async with background_sync(settings) as reload_sync, card_notifications() as subscribers:
-            app.state.card_subscribers = subscribers
+            app.state.card_subscribers, app.state.command_subscribers = subscribers
             app.state.reload_sync = reload_sync
             yield
 

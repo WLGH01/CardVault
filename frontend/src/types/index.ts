@@ -267,6 +267,8 @@ export interface BackupHistoryItem {
 export type SyncTargetType = "sillytavern" | "rphub";
 
 export interface SyncTargetConfig {
+  inventory_at: string | null;
+  directory_sync: boolean;
   id: string;
   type: SyncTargetType;
   name: string;

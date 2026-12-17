@@ -15,8 +15,8 @@ from watchfiles import Change, awatch
 
 from app.core.config import Settings
 from app.db.database import get_session_factory
-from app.db.models import Card, SyncMapping, SyncTarget
-from app.services.sync_service import external_push_card, pull_from_target
+from app.db.models import Card, SyncCommand, SyncMapping, SyncTarget
+from app.services.sync_service import pull_from_target, sync_st_directory
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +31,8 @@ def _target():
 def _pull(settings: Settings, ids: list[str] | None):
     with get_session_factory()(expire_on_commit=False) as db:
         with httpx.Client(timeout=httpx.Timeout(15, connect=3)) as client:
-            pull_from_target(db, settings, "rphub", http_client=client, remote_ids=ids)
+            pull_from_target(db, settings, "rphub", http_client=client, remote_ids=ids or None,
+                             inventory=ids == [])
 
 
 async def _listen(url: str, key: str, queue: asyncio.Queue):
@@ -53,7 +54,10 @@ async def _listen(url: str, key: str, queue: asyncio.Queue):
                     queue.put_nowait(None)
                     async for line in response.aiter_lines():
                         if line.startswith("data:"):
-                            added = json.loads(line[5:]).get("added")
+                            change = json.loads(line[5:])
+                            if change.get("removed"):
+                                queue.put_nowait([])
+                            added = change.get("added")
                             if isinstance(added, list) and added:
                                 queue.put_nowait([x for x in added if isinstance(x, str) and x])
                         elif line.startswith(": keepalive"):
@@ -90,16 +94,18 @@ async def _run_rphub(settings: Settings, changed: asyncio.Event, queue: asyncio.
                 if changed.is_set():
                     break
                 full = first is None
+                check_inventory = first == []
                 ids = set(first or [])
                 while not queue.empty():
                     batch = queue.get_nowait()
                     full |= batch is None
+                    check_inventory |= batch == []
                     ids.update(batch or [])
                 if full or len(ids) > 100:
                     await asyncio.to_thread(_pull, settings, None)
                     deadline = asyncio.get_running_loop().time() + max(60, settings.rphub_poll_seconds)
-                elif ids:
-                    await asyncio.to_thread(_pull, settings, sorted(ids))
+                elif check_inventory or ids:
+                    await asyncio.to_thread(_pull, settings, [] if check_inventory else sorted(ids))
         except Exception:
             log.exception("RP-Hub background sync failed")
             await asyncio.sleep(30)
@@ -109,21 +115,9 @@ async def _run_rphub(settings: Settings, changed: asyncio.Event, queue: asyncio.
                 await asyncio.gather(listener, return_exceptions=True)
 
 
-def _import_st_files(settings: Settings, paths: set[Path]):
+def _import_st_files(settings: Settings, paths: set[Path] | None):
     with get_session_factory()() as db:
-        known = set(db.scalars(
-            select(SyncMapping.remote_id).join(SyncTarget).where(SyncTarget.type == "sillytavern")
-        ))
-        for path in sorted(paths):
-            if path.name in known or path.suffix.lower() != ".png" or path.is_symlink():
-                continue
-            try:
-                if path.is_file():
-                    external_push_card(db, settings, target_type="sillytavern", filename=path.name,
-                                       raw_bytes=path.read_bytes(), remote_id=path.name, extra_tags=[])
-            except Exception:
-                db.rollback()
-                log.exception("Could not import SillyTavern card %s", path.name)
+        sync_st_directory(db, settings, paths)
 
 
 async def _watch_st(settings: Settings, folder: Path):
@@ -133,13 +127,11 @@ async def _watch_st(settings: Settings, folder: Path):
             async for changes in awatch(folder, recursive=False, debounce=800, step=250,
                                         yield_on_timeout=True, rust_timeout=1000):
                 # Register the watch before scanning for additions while offline.
-                if initial:
-                    paths = await asyncio.to_thread(lambda: set(folder.iterdir()))
+                if initial or any(change == Change.deleted for change, _ in changes):
+                    await asyncio.to_thread(_import_st_files, settings, None)
                     initial = False
-                else:
-                    paths = {Path(name) for change, name in changes if change != Change.deleted}
-                if paths:
-                    await asyncio.to_thread(_import_st_files, settings, paths)
+                elif changes:
+                    await asyncio.to_thread(_import_st_files, settings, {Path(name) for _, name in changes})
         except Exception:
             log.exception("SillyTavern directory watch failed")
             await asyncio.sleep(60)
@@ -176,26 +168,35 @@ async def card_notifications():
     loop = asyncio.get_running_loop()
     subscribers: set[asyncio.Event] = set()
 
-    def wake():
-        for signal in subscribers:
+    commands: set[asyncio.Event] = set()
+
+    def wake(group):
+        for signal in group:
             signal.set()
 
     def record(db, flush_context):
-        if any(isinstance(row, (Card, SyncMapping)) for row in chain(db.new, db.deleted)):
+        if any(isinstance(row, SyncCommand) for row in db.new):
+            db.info["notify_commands"] = True
+        if (any(isinstance(row, (Card, SyncMapping)) for row in chain(db.new, db.deleted))
+                or any(isinstance(row, (SyncMapping, SyncCommand)) and db.is_modified(row)
+                       for row in db.dirty)):
             db.info["notify_cards"] = True
 
     def committed(db):
         if db.info.pop("notify_cards", False):
-            loop.call_soon_threadsafe(wake)
+            loop.call_soon_threadsafe(wake, subscribers)
+        if db.info.pop("notify_commands", False):
+            loop.call_soon_threadsafe(wake, commands)
 
     def rollback(db):
+        db.info.pop("notify_commands", None)
         db.info.pop("notify_cards", None)
 
     listeners = [("after_flush", record), ("after_commit", committed), ("after_rollback", rollback)]
     for name, callback in listeners:
         event.listen(Session, name, callback)
     try:
-        yield subscribers
+        yield subscribers, commands
     finally:
         for name, callback in listeners:
             event.remove(Session, name, callback)

@@ -8,6 +8,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from itertools import islice
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -49,6 +50,7 @@ from app.services.png_card import CardParseError, parse_card_file
 
 ONLINE_HEARTBEAT_WINDOW = timedelta(seconds=120)
 _RPHUB_PULL_LOCK = threading.Lock()
+_ST_DIRECTORY_LOCK = threading.Lock()
 
 
 def _utcnow() -> datetime:
@@ -118,11 +120,12 @@ def _compute_target_status(target: SyncTarget) -> str:
     return target.status
 
 
-def _build_target_config(db: Session, target: SyncTarget) -> SyncTargetConfig:
+def _build_target_config(db: Session, target: SyncTarget, *, directory_sync: bool = False) -> SyncTargetConfig:
     deployed_count = db.execute(
         select(func.count(func.distinct(SyncMapping.card_id)))
         .join(Card, Card.id == SyncMapping.card_id)
-        .where(SyncMapping.target_id == target.id, Card.is_deleted.is_(False))
+        .where(SyncMapping.target_id == target.id, Card.is_deleted.is_(False),
+               ~SyncMapping.remote_id.startswith("pending:"))
     ).scalar_one()
 
     pending_commands = db.execute(
@@ -138,8 +141,10 @@ def _build_target_config(db: Session, target: SyncTarget) -> SyncTargetConfig:
         endpoint_url=target.endpoint_url,
         has_api_key=bool(target.api_key),
         api_key_preview=_mask_secret(target.api_key),
-        status=_compute_target_status(target),
+        status=target.status if directory_sync else _compute_target_status(target),
         last_sync_at=target.last_sync_at,
+        inventory_at=target.inventory_at,
+        directory_sync=directory_sync,
         deployed_count=int(deployed_count),
         pending_commands=int(pending_commands),
     )
@@ -171,6 +176,9 @@ def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
     out: list[SyncDeployedCard] = []
     for m in mappings:
         state = "pending" if m.remote_id.startswith("pending:") else "synced"
+        summary = card_to_summary(m.card, version_count=version_counts.get(m.card_id, 1))
+        if m.remote_name:
+            summary.name = m.remote_name
         out.append(
             SyncDeployedCard(
                 mapping_id=m.id,
@@ -178,10 +186,7 @@ def _list_deployed_cards(db: Session, target_id: str) -> list[SyncDeployedCard]:
                 remote_id=m.remote_id,
                 sync_state=state,
                 synced_at=m.synced_at,
-                card=card_to_summary(
-                    m.card,
-                    version_count=version_counts.get(m.card_id, 1),
-                ),
+                card=summary,
             )
         )
     return out
@@ -195,7 +200,7 @@ def get_sync_overview(db: Session, settings: Settings) -> SyncOverviewResponse:
     return SyncOverviewResponse(
         api_key=api_key,
         targets=[
-            _build_target_config(db, st_target),
+            _build_target_config(db, st_target, directory_sync=bool(settings.st_characters_dir)),
             _build_target_config(db, rp_target),
         ],
         sillytavern_cards=_list_deployed_cards(db, st_target.id),
@@ -235,6 +240,8 @@ def _upsert_mapping(db: Session, card_id: str, target_id: str, remote_id: str) -
     )
     now = _utcnow()
     if existing is not None:
+        if existing.remote_id != remote_id:
+            existing.remote_name = None
         existing.remote_id = remote_id
         existing.synced_at = now
         return existing
@@ -667,12 +674,15 @@ def remove_cards_from_target(
                 headers=_rphub_headers(target),
                 json={"remote_ids": remote_ids, "card_ids": card_ids},
             )
-            if resp.status_code < 400:
-                target.status = "online"
-                target.last_sync_at = now
+            resp.raise_for_status()
+            if not resp.json().get("ok"):
+                raise ValueError("RP-Hub refused removal")
+            target.status = "online"
+            target.last_sync_at = now
         except Exception:
-            # Do not block local unmapping if remote is temporarily unreachable
-            pass
+            target.status = "error"
+            db.commit()
+            raise ValueError("RP-Hub 未确认移除，已保留部署记录")
         finally:
             if should_close:
                 client_ctx.close()
@@ -710,7 +720,9 @@ def remove_cards_from_target(
 
     removed_count = len(mappings)
     for m in mappings:
-        db.delete(m)
+        # A queued removal is not proof the remote PNG was removed.
+        if use_direct_http or m.remote_id.startswith("pending:"):
+            db.delete(m)
     db.commit()
 
     trashed_count = 0
@@ -817,7 +829,11 @@ def _reconcile_stale_mappings(
     keep_remotes = keep_remote_ids or set()
     protected = protected_card_ids or set()
     for mapping in existing_mappings:
-        if mapping.remote_id.startswith("pending:"):
+        if mapping.remote_id.startswith("pending:") and db.scalar(
+            select(SyncCommand.id).where(SyncCommand.target_id == target_id,
+                                         SyncCommand.card_id == mapping.card_id,
+                                         SyncCommand.action == "deploy", SyncCommand.status == "pending")
+        ):
             continue
         if mapping.card_id in keep_card_ids or mapping.card_id in protected:
             continue
@@ -828,6 +844,32 @@ def _reconcile_stale_mappings(
     return removed
 
 
+def _hydrate_inventory(db: Session, target: SyncTarget, client: httpx.Client, rows: list[dict]):
+    """Only request bodies for remote IDs that don't have a local mapping yet."""
+    known = set(db.scalars(select(SyncMapping.remote_id).where(SyncMapping.target_id == target.id)))
+    missing = {}
+    for row in rows:
+        rid = row.get("remote_id")
+        if not isinstance(rid, str) or not rid.strip():
+            raise ValueError("远端清单缺少角色 ID")
+        if rid not in known:
+            missing[rid] = row
+    ids = list(missing)
+    for start in range(0, len(ids), 80):
+        response = client.get(f"{target.endpoint_url}/api/sync/list",
+                              headers=_rphub_headers(target), params={"id": ids[start:start+80]})
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("partial") or not isinstance(data.get("cards"), list):
+            raise ValueError("无法拉取新增角色")
+        for item in data["cards"]:
+            rid = item.get("remote_id")
+            if rid in missing:
+                missing.pop(rid).update(item)
+    if missing:
+        raise ValueError("核对期间远端清单发生变化，请重试")
+
+
 def pull_from_target(
     db: Session,
     settings: Settings,
@@ -835,10 +877,14 @@ def pull_from_target(
     *,
     http_client: httpx.Client | None = None,
     remote_ids: list[str] | None = None,
+    inventory: bool = False,
 ) -> SyncPullResponse:
     targets = ensure_default_targets(db)
     target = targets[target_type]
     now = _utcnow()
+
+    if target_type == "sillytavern" and settings.st_characters_dir:
+        return sync_st_directory(db, settings)
 
     if target_type == "sillytavern":
         existing_pull = (
@@ -899,7 +945,7 @@ def pull_from_target(
                 resp = client_ctx.get(
                     f"{target.endpoint_url}/api/sync/list",
                     headers=_rphub_headers(target),
-                    params={"id": remote_ids} if remote_ids else None,
+                    params={"id": remote_ids} if remote_ids else ({"inventory": "1"} if inventory else None),
                 )
                 if resp.status_code >= 400:
                     target.status = "error"
@@ -910,6 +956,13 @@ def pull_from_target(
                         message=f"拉取失败: HTTP {resp.status_code}",
                     )
                 payload = resp.json() if resp.content else {}
+                if (not isinstance(payload, dict) or payload.get("ok") is False
+                        or not isinstance(payload.get("cards"), list)
+                        or not all(isinstance(row, dict) and any(row.get(k) for k in
+                                   ("remote_id", "uuid", "id", "name")) for row in payload["cards"])):
+                    raise ValueError("无效的远端清单，保留上次记录")
+                if payload.get("inventory"):
+                    _hydrate_inventory(db, target, client_ctx, payload["cards"])
             except Exception as exc:
                 target.status = "error"
                 db.commit()
@@ -919,8 +972,7 @@ def pull_from_target(
                     message=f"拉取失败: {exc}",
                 )
 
-            has_valid_card_list = isinstance(payload, dict) and isinstance(payload.get("cards"), list)
-            remote_cards = payload.get("cards") if has_valid_card_list else []
+            remote_cards = payload["cards"]
 
             filters = [SyncMapping.target_id == target.id]
             if remote_ids:
@@ -970,8 +1022,11 @@ def pull_from_target(
                         fast_card = candidate
 
                 if fast_card is not None:
-                    if remote_id not in existing_by_remote:
-                        _upsert_mapping(db, fast_card.id, target.id, remote_id or fast_card.id)
+                    mapping = existing_by_remote.get(remote_id)
+                    if mapping is None or mapping.card_id != fast_card.id:
+                        mapping = _upsert_mapping(db, fast_card.id, target.id, remote_id or fast_card.id)
+                    if name and mapping.remote_name != name:
+                        mapping.remote_name = name
                     _upgrade_platform_support(fast_card, "rphub")
                     if item_tags:
                         existing_tag_names = {
@@ -1034,7 +1089,7 @@ def pull_from_target(
                     card = _find_existing_card_by_name(db, effective_name)
 
                 if card is not None and not card.is_deleted:
-                    _upsert_mapping(db, card.id, target.id, remote_id or card.id)
+                    _upsert_mapping(db, card.id, target.id, remote_id or card.id).remote_name = name or None
                     _upgrade_platform_support(card, "rphub")
                     _sync_tags_for_card(db, card.id, item_tags, source="st_import", tag_cache=tag_cache)
                     if not _card_has_avatar_file(settings, card):
@@ -1061,7 +1116,7 @@ def pull_from_target(
                         extra_tags=[str(t) for t in item_tags if isinstance(t, str)],
                     )
                     if imp.success and imp.card is not None:
-                        _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id)
+                        _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id).remote_name = name or None
                         if not imp.card.has_avatar and any(item.get(k) for k in ("has_avatar", "avatar_url", "avatar_base64")):
                             avatars[imp.card.id] = (item, remote_id)
                         seen_card_ids.add(imp.card.id)
@@ -1070,7 +1125,8 @@ def pull_from_target(
                         else:
                             imported_count += 1
 
-            if has_valid_card_list and remote_ids is None and not payload.get("partial"):
+            if remote_ids is None and not payload.get("partial"):
+                target.inventory_at = now
                 removed_count = _reconcile_stale_mappings(db, target.id, seen_card_ids)
 
             # Release SQLite writes before network I/O. Workers never touch the session.
@@ -1118,27 +1174,24 @@ def auto_sync_targets(
     st_target = targets["sillytavern"]
     rp_target = targets["rphub"]
 
+    # Wake the plugin first so the two inventories can be verified concurrently.
+    if settings.st_characters_dir or _compute_target_status(st_target) == "online" or force_st:
+        st_result = pull_from_target(db, settings, "sillytavern")
+    else:
+        st_result = SyncPullResponse(target_type="sillytavern", mode="queued",
+                                     message="酒馆插件离线，暂时显示上次核对结果")
+
     if rp_target.endpoint_url.strip():
         if http_client is not None:
-            rp_result = pull_from_target(db, settings, "rphub", http_client=http_client)
+            rp_result = pull_from_target(db, settings, "rphub", http_client=http_client, inventory=True)
         else:
             with httpx.Client(timeout=httpx.Timeout(15.0, connect=2.0)) as fast_client:
-                rp_result = pull_from_target(db, settings, "rphub", http_client=fast_client)
+                rp_result = pull_from_target(db, settings, "rphub", http_client=fast_client, inventory=True)
     else:
         rp_result = SyncPullResponse(
             target_type="rphub",
             mode="direct",
             message="未配置 RP-Hub 服务端地址，已跳过自动同步",
-        )
-
-    st_status = _compute_target_status(st_target)
-    if st_status == "online" or force_st:
-        st_result = pull_from_target(db, settings, "sillytavern")
-    else:
-        st_result = SyncPullResponse(
-            target_type="sillytavern",
-            mode="queued",
-            message="SillyTavern 插件当前离线，上线后将自动同步",
         )
 
     return SyncAutoResponse(
@@ -1215,7 +1268,8 @@ def external_report_cards(
             continue
 
         if mapping is None or mapping.card_id != card.id:
-            _upsert_mapping(db, card.id, target.id, rc.remote_id)
+            mapping = _upsert_mapping(db, card.id, target.id, rc.remote_id)
+        mapping.remote_name = rc.name
         matched_card_ids.add(card.id)
         matched_count += 1
         current = tag_cache.get(card.id, set())
@@ -1225,6 +1279,7 @@ def external_report_cards(
         )
 
     if payload.is_full_snapshot:
+        target.inventory_at = now
         pending_deploy_ids = {
             cmd.card_id
             for cmd in db.execute(
@@ -1350,6 +1405,14 @@ def external_ack_command(
     if payload.status == "completed" and cmd.action == "deploy" and cmd.card_id:
         remote_id = (payload.remote_id or cmd.remote_id or cmd.card_id).strip()
         _upsert_mapping(db, cmd.card_id, cmd.target_id, remote_id)
+    elif cmd.card_id and ((cmd.action == "remove" and payload.status == "completed")
+                          or (cmd.action == "deploy" and payload.status == "failed")):
+        expected = cmd.remote_id if cmd.action == "remove" else f"pending:{cmd.card_id}"
+        for mapping in db.scalars(select(SyncMapping).where(
+            SyncMapping.target_id == cmd.target_id, SyncMapping.card_id == cmd.card_id,
+            SyncMapping.remote_id == expected,
+        )):
+            db.delete(mapping)
 
     db.commit()
     return True
@@ -1413,7 +1476,7 @@ def external_push_card(
         body_hash=compute_body_hash(parsed.card_data),
     )
     if dup_card is not None:
-        _upsert_mapping(db, dup_card.id, target.id, remote_id or dup_card.id)
+        _upsert_mapping(db, dup_card.id, target.id, remote_id or dup_card.id).remote_name = parsed.name
         _upgrade_platform_support(dup_card, target_type)
         _sync_tags_for_card(
             db, dup_card.id, [*parsed.tags, *extra_tags], source="st_import"
@@ -1450,3 +1513,43 @@ def external_push_card(
         "card_id": imp.card.id,
         "name": imp.card.name,
     }
+
+
+def sync_st_directory(db: Session, settings: Settings, paths: set[Path] | None = None) -> SyncPullResponse:
+    """Use a complete directory listing only for startup, deletes and explicit checks."""
+    folder = settings.st_characters_dir
+    assert folder is not None
+    with _ST_DIRECTORY_LOCK:
+        target = ensure_default_targets(db)["sillytavern"]
+        full = paths is None
+        try:
+            if full:
+                paths = set(folder.iterdir())
+            files = {p.name: p for p in paths if p.suffix.lower() == ".png" and not p.is_symlink()}
+        except OSError:
+            target.status = "error"
+            db.commit()
+            return SyncPullResponse(target_type="sillytavern", mode="direct",
+                                    message="拉取失败：酒馆目录不可用，保留上次记录")
+
+        known = set(db.scalars(select(SyncMapping.remote_id).where(SyncMapping.target_id == target.id)))
+        imported = failed = removed = 0
+        for name in sorted(files.keys() - known):
+            try:
+                result = external_push_card(db, settings, target_type="sillytavern", filename=name,
+                                            raw_bytes=files[name].read_bytes(), remote_id=name, extra_tags=[])
+                imported += int(result["imported"])
+            except (OSError, ValueError):
+                db.rollback()
+                failed += 1
+        if full:
+            removed = _reconcile_stale_mappings(db, target.id, set(), keep_remote_ids=set(files))
+            target.inventory_at = _utcnow()
+        target.status = "error" if failed else "online"
+        target.last_sync_at = _utcnow()
+        db.commit()
+        return SyncPullResponse(
+            target_type="sillytavern", mode="direct", imported_count=imported,
+            matched_count=len(files) - imported - failed, removed_count=removed,
+            message=f"酒馆目录核对完成，新增 {imported} 张，移除过期部署记录 {removed} 条，读取失败 {failed} 张",
+        )

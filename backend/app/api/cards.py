@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.events import change_stream
 from app.db.database import get_db
 from app.db.models import Card
 from app.schemas import (
@@ -109,26 +109,7 @@ def import_cards(
 
 @router.get("/events")
 async def card_events(request: Request):
-    async def stream():
-        signal = asyncio.Event()
-        subscribers = request.app.state.card_subscribers
-        subscribers.add(signal)
-        try:
-            yield ": ready\n\n"
-            while True:
-                try:
-                    await asyncio.wait_for(signal.wait(), 25)
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                await asyncio.sleep(0.8)
-                signal.clear()
-                yield "data: changed\n\n"
-        finally:
-            subscribers.discard(signal)
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return change_stream(request.app.state.card_subscribers)
 
 
 @router.get("/revision")

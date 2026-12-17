@@ -679,3 +679,63 @@ def test_partial_pull_preserves_other_mappings(client):
         assert result.imported_count == 1 and result.removed_count == 0
     cards = tc.get("/api/cards").json()["items"]
     assert len(cards) == 2 and all("rphub" in card["deployed_targets"] for card in cards)
+
+
+def test_inventory_hydrates_only_new_cards_and_preserves_cache_on_error(client):
+    tc, settings = client
+    tc.put("/api/sync/targets/rphub", json={"endpoint_url": "http://rp.test", "api_key": "test"})
+    names = {"a": "Alpha", "b": "Beta"}
+    fetched = []
+
+    def handler(request):
+        if request.url.params.get("inventory") == "1":
+            return httpx.Response(200, json={"inventory": True, "cards": [
+                {"remote_id": rid, "name": name} for rid, name in names.items()
+            ]})
+        ids = request.url.params.get_list("id")
+        fetched.extend(ids)
+        return httpx.Response(200, json={"partial": True, "cards": [
+            {"remote_id": rid, "name": names[rid], "card_data": {"name": names[rid]}} for rid in ids
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as remote, get_session_factory()() as db:
+        auto_sync_targets(db, settings, http_client=remote)
+        del names["b"]
+        names["a"] = "Renamed"
+        names["c"] = "Gamma"
+        result = auto_sync_targets(db, settings, http_client=remote)
+        assert result.rphub.removed_count == result.rphub.imported_count == 1
+        assert fetched == ["a", "b", "c"]
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"ok": False, "cards": []})
+    )) as remote, get_session_factory()() as db:
+        auto_sync_targets(db, settings, http_client=remote)
+    overview = tc.get("/api/sync/overview").json()
+    assert {item["card"]["name"] for item in overview["rphub_cards"]} == {"Renamed", "Gamma"}
+    assert {item["name"] for item in tc.get("/api/cards").json()["items"]} == {"Alpha", "Beta", "Gamma"}
+    rp = next(t for t in overview["targets"] if t["type"] == "rphub")
+    assert rp["inventory_at"] and rp["status"] == "error"
+
+
+def test_st_failed_deploy_and_unconfirmed_remove(client):
+    tc, _ = client
+    headers = {"X-API-Key": "phase3-secret-key"}
+    card_id = tc.post("/api/cards/import", files={
+        "files": ("x.png", _make_card_png("New", []), "image/png")
+    }).json()["results"][0]["card"]["id"]
+    payload = {"target_type": "sillytavern", "card_ids": [card_id]}
+
+    def ack(status):
+        cmd = tc.get("/api/sync/external/commands?target=sillytavern", headers=headers).json()[0]
+        tc.post(f"/api/sync/external/commands/{cmd['id']}/ack", headers=headers,
+                json={"status": status, "remote_id": "New.png"}).raise_for_status()
+
+    tc.post("/api/sync/deploy", json=payload).raise_for_status()
+    ack("failed")
+    assert not tc.get("/api/sync/overview").json()["sillytavern_cards"]
+    tc.post("/api/sync/deploy", json=payload).raise_for_status()
+    ack("completed")
+    tc.post("/api/sync/remove", json=payload).raise_for_status()
+    assert len(tc.get("/api/sync/overview").json()["sillytavern_cards"]) == 1
+    ack("completed")
+    assert not tc.get("/api/sync/overview").json()["sillytavern_cards"]

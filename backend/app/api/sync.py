@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
+from app.api.events import change_stream
 from app.core.security import verify_api_key
 from app.db.database import get_db
 from app.schemas import (
@@ -96,12 +97,12 @@ def remove_deployed_cards(
     payload: SyncRemoveRequest,
     db: Session = Depends(get_db),
 ) -> SyncRemoveResponse:
-    return remove_cards_from_target(
-        db,
-        payload.target_type,
-        payload.card_ids,
-        also_trash=payload.also_trash,
-    )
+    try:
+        return remove_cards_from_target(
+            db, payload.target_type, payload.card_ids, also_trash=payload.also_trash,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/pull/{target_type}", response_model=SyncPullResponse)
@@ -168,6 +169,11 @@ def external_client_push_card(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/external/events", dependencies=[Depends(verify_api_key)])
+async def external_events(request: Request):
+    return change_stream(request.app.state.command_subscribers)
 
 
 @router.get(
