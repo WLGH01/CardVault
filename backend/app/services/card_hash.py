@@ -51,6 +51,33 @@ def _canonical_fields(card_data: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def matches_cross_platform(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """RP-Hub may omit optional fields when reconstructing a V2 card."""
+    a, b = _canonical_fields(left), _canonical_fields(right)
+    for fields in (a, b):
+        for key, value in fields.items():
+            if isinstance(value, str):
+                fields[key] = value.replace("\r\n", "\n").replace("\r", "\n")
+    # RP-Hub converts ST positions (e.g. after_char to at_depth) and
+    # discards entry IDs and extensions. Compare the shared ordered entries.
+    books = [(f["character_book"] or {}).get("entries") or [] for f in (a, b)]
+    if any(not isinstance(book, list) for book in books):
+        return False
+    keys = ("keys", "content", "enabled", "constant", "use_regex", "insertion_order", "comment")
+    for f, book in zip((a, b), books):
+        if any(not isinstance(entry, dict) for entry in book):
+            return False
+        f["character_book"] = [tuple(entry.get(k) for k in keys) for entry in book]
+    if not a["name"] or not a["first_mes"]:
+        return False
+    if not (a["description"] and len(a["description"]) + len(a["first_mes"]) >= 12):
+        if not any(str(e.get("content") or "").strip() for e in books[0]):
+            return False
+    optional = {"creator", "creator_notes", "post_history_instructions", "system_prompt",
+                "alternate_greetings"}
+    return all(a[k] == b[k] or (k in optional and (not a[k] or not b[k])) for k in a)
+
+
 def _hash_canonical_dict(payload: dict[str, Any]) -> str:
     encoded = json.dumps(
         payload,

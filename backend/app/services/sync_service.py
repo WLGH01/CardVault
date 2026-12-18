@@ -42,7 +42,9 @@ from app.services.card_service import (
     card_to_summary,
     export_card_bytes,
     find_duplicate,
+    find_cross_platform_card,
     import_card_file,
+    reconcile_platform_cards,
     replace_card_avatar,
     soft_delete_cards,
 )
@@ -493,6 +495,7 @@ def deploy_cards_to_target(
                 for idx, cid, card_id, remote_id, err in post_outcomes:
                     if err is None and remote_id is not None:
                         _upsert_mapping(db, card_id, target.id, remote_id)
+                        _upgrade_platform_support(cards_by_id[card_id], target_type)
                         target.status = "online"
                         target.last_sync_at = now
                         deployed_count += 1
@@ -559,6 +562,7 @@ def deploy_cards_to_target(
                         resp_json = resp.json() if resp.content else {}
                         remote_id = str(resp_json.get("remote_id") or card.id)
                         _upsert_mapping(db, card.id, target.id, remote_id)
+                        _upgrade_platform_support(card, target_type)
                         target.status = "online"
                         target.last_sync_at = now
                         deployed_count += 1
@@ -1085,6 +1089,8 @@ def pull_from_target(
                     body_hash=item_body_hash,
                 )
 
+                if card is None and item_card_data:
+                    card = find_cross_platform_card(db, "rphub", effective_name, item_card_data)
                 if card is None and effective_name and raw_bytes is None:
                     card = _find_existing_card_by_name(db, effective_name)
 
@@ -1148,6 +1154,8 @@ def pull_from_target(
 
         target.status = "online"
         target.last_sync_at = now
+        if not remote_ids:
+            reconcile_platform_cards(db)
         db.commit()
         msg = f"已完成 RP-Hub 同步：库内已存在去重 {matched_count} 张，新导入 {imported_count} 张"
         if removed_count > 0:
@@ -1233,7 +1241,7 @@ def external_report_cards(
 
     mappings = db.scalars(
         select(SyncMapping).where(SyncMapping.target_id == target.id)
-        .options(selectinload(SyncMapping.card).load_only(Card.id, Card.is_deleted))
+        .options(selectinload(SyncMapping.card).load_only(Card.id, Card.is_deleted, Card.platform_support))
     ).all()
     by_remote = {m.remote_id: m for m in mappings}
     known_tags = {}
@@ -1249,7 +1257,7 @@ def external_report_cards(
     by_name = {}
     if not payload.verify_new_cards and any(rc.remote_id not in by_remote for rc in payload.cards):
         for candidate in db.scalars(
-            select(Card).options(load_only(Card.id, Card.name, Card.is_deleted))
+            select(Card).options(load_only(Card.id, Card.name, Card.is_deleted, Card.platform_support))
             .where(Card.is_deleted.is_(False))
             .order_by(Card.avatar_path.is_(None), Card.created_at)
         ):
@@ -1270,6 +1278,7 @@ def external_report_cards(
         if mapping is None or mapping.card_id != card.id:
             mapping = _upsert_mapping(db, card.id, target.id, rc.remote_id)
         mapping.remote_name = rc.name
+        _upgrade_platform_support(card, payload.target_type)
         matched_card_ids.add(card.id)
         matched_count += 1
         current = tag_cache.get(card.id, set())
@@ -1301,6 +1310,7 @@ def external_report_cards(
             keep_remote_ids=reported_remote_ids,
             protected_card_ids=pending_deploy_ids,
         )
+        reconcile_platform_cards(db)
 
     db.commit()
     return ExternalReportResponse(
@@ -1405,6 +1415,9 @@ def external_ack_command(
     if payload.status == "completed" and cmd.action == "deploy" and cmd.card_id:
         remote_id = (payload.remote_id or cmd.remote_id or cmd.card_id).strip()
         _upsert_mapping(db, cmd.card_id, cmd.target_id, remote_id)
+        card = db.get(Card, cmd.card_id)
+        if card and target:
+            _upgrade_platform_support(card, target.type)
     elif cmd.card_id and ((cmd.action == "remove" and payload.status == "completed")
                           or (cmd.action == "deploy" and payload.status == "failed")):
         expected = cmd.remote_id if cmd.action == "remove" else f"pending:{cmd.card_id}"
@@ -1475,6 +1488,8 @@ def external_push_card(
         content_hash=compute_content_hash(parsed.card_data),
         body_hash=compute_body_hash(parsed.card_data),
     )
+    if dup_card is None:
+        dup_card = find_cross_platform_card(db, target_type, parsed.name, parsed.card_data)
     if dup_card is not None:
         _upsert_mapping(db, dup_card.id, target.id, remote_id or dup_card.id).remote_name = parsed.name
         _upgrade_platform_support(dup_card, target_type)
@@ -1544,6 +1559,7 @@ def sync_st_directory(db: Session, settings: Settings, paths: set[Path] | None =
                 failed += 1
         if full:
             removed = _reconcile_stale_mappings(db, target.id, set(), keep_remote_ids=set(files))
+            reconcile_platform_cards(db)
             target.inventory_at = _utcnow()
         target.status = "error" if failed else "online"
         target.last_sync_at = _utcnow()

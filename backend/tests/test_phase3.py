@@ -403,6 +403,56 @@ def test_st_report_same_name_variants_and_push_dedup(client):
     assert {"Original", "TagA", "TagB", "TagC", "TagD", "FromVariant", "ExtraDupTag"} <= nora_tags
 
 
+def _platform_card(platform, content="The lost library"):
+    entry = {"content": content, "keys": ["library"], "enabled": True, "position": "at_depth"}
+    data = {"name": "Archivist", "first_mes": "Hello", "character_book": {"entries": [entry]},
+            "tags": [platform]}
+    if platform == "sillytavern":
+        entry.update(position="after_char", id=1, extensions={"depth": 3})
+        data.update(creator_notes="Notes", alternate_greetings=["Welcome"])
+    return json.dumps({"spec": "chara_card_v2", "data": data}).encode()
+
+
+@pytest.mark.parametrize("first", ["rphub", "sillytavern"])
+def test_cross_platform_worldbook_sync(client, first):
+    tc, _ = client
+    second = "sillytavern" if first == "rphub" else "rphub"
+
+    def push(platform, remote, content="The lost library"):
+        response = tc.post("/api/sync/external/push-card", headers={"X-API-Key": "phase3-secret-key"},
+                           files={"file": ("card.json", _platform_card(platform, content))},
+                           data={"target_type": platform, "remote_id": remote})
+        assert response.status_code == 200
+        return response.json()["card_id"]
+
+    cid = push(first, "one")
+    assert push(second, "two") == push(second, "two") == cid
+    card = tc.get(f"/api/cards/{cid}").json()
+    assert card["platform_support"] == "both"
+    assert set(card["deployed_targets"]) == {"sillytavern", "rphub"}
+    assert push(second, "different", "Different world") != cid
+
+
+def test_full_report_merges_previously_mapped_pair(client):
+    tc, _ = client
+    ids = {}
+    for platform in ("sillytavern", "rphub"):
+        result = tc.post("/api/cards/import", files={"files": ("card.json", _platform_card(platform))},
+                         data={"platform_support": platform}).json()
+        ids[platform] = result["results"][0]["card"]["id"]
+        tc.patch(f"/api/cards/{ids[platform]}", json={"rating": 5 if platform == "rphub" else 0})
+        response = tc.post("/api/sync/external/report", headers={"X-API-Key": "phase3-secret-key"},
+                           json={"target_type": platform, "is_full_snapshot": platform == "rphub",
+                                 "cards": [{"name": "Archivist", "remote_id": platform,
+                                            "card_id": ids[platform]}]})
+        assert response.status_code == 200
+    assert tc.get("/api/cards").json()["total"] == 1
+    card = tc.get("/api/cards?platform_support=both").json()["items"][0]
+    assert card["id"] == ids["sillytavern"] and card["rating"] == 5
+    assert set(card["deployed_targets"]) == set(ids)
+    assert {t["name"] for t in card["tags"]} == set(ids)
+
+
 def test_pull_and_push_deduplicate_by_md5_and_content_hash(client):
     tc, settings = client
     headers = {"X-API-Key": "phase3-secret-key"}

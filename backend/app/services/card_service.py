@@ -24,7 +24,7 @@ from app.schemas import (
     ImportFileResult,
     TagItem,
 )
-from app.services.card_hash import compute_body_hash, compute_content_hash, compute_file_md5
+from app.services.card_hash import compute_body_hash, compute_content_hash, compute_file_md5, matches_cross_platform
 from app.services.png_card import (
     CardParseError,
     build_placeholder_png,
@@ -202,6 +202,17 @@ def find_duplicate(db: Session, *, file_md5=None, content_hash=None, body_hash=N
     return None
 
 
+def find_cross_platform_card(db: Session, platform: str, name: str, data: dict[str, Any]) -> Card | None:
+    opposite = {"sillytavern": "rphub", "rphub": "sillytavern"}.get(platform)
+    if not opposite or not name:
+        return None
+    candidates = db.scalars(select(Card).where(
+        Card.is_deleted.is_(False), Card.name == name, Card.platform_support.in_([opposite, "both"])
+    ))
+    matches = [c for c in candidates if matches_cross_platform(c.card_data, data)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def import_card_file(
     db: Session,
     settings: Settings,
@@ -225,7 +236,11 @@ def import_card_file(
         db.execute(text("BEGIN IMMEDIATE"))
     existing = find_duplicate(db, file_md5=file_md5, content_hash=content_hash,
                               body_hash=body_hash if sync_import else None)
+    if existing is None and sync_import:
+        existing = find_cross_platform_card(db, platform_support, parsed.name, parsed.card_data)
     if existing is not None:
+        if sync_import and existing.platform_support != platform_support:
+            existing.platform_support = "both"
         result = ImportFileResult(filename=filename, success=True, duplicate=True,
                                   card=card_to_summary(existing))
         db.commit()
@@ -683,6 +698,48 @@ def replace_card_avatar(
     loaded = _load_card_with_relations(db, card_id)
     assert loaded is not None
     return card_to_detail(loaded)
+
+
+def reconcile_platform_cards(db: Session) -> int:
+    """Repair already mapped pairs during full sync without loading the whole vault."""
+    db.flush()
+    names = (select(Card.name).where(Card.is_deleted.is_(False))
+             .group_by(Card.name).having(func.count() == 2,
+                 func.min(Card.platform_support) == "rphub",
+                 func.max(Card.platform_support) == "sillytavern"))
+    pairs: dict[str, dict[str, Card]] = {}
+    for card in db.scalars(select(Card).where(Card.is_deleted.is_(False), Card.name.in_(names))
+                           .execution_options(populate_existing=True)):
+        pairs.setdefault(card.name, {})[card.platform_support] = card
+    merged = 0
+    for pair in pairs.values():
+        keep, other = pair["sillytavern"], pair["rphub"]
+        mappings = keep.sync_mappings + other.sync_mappings
+        if not mappings or any(m.remote_id.startswith("pending:") for m in mappings):
+            continue
+        if {m.target_id for m in keep.sync_mappings} & {m.target_id for m in other.sync_mappings}:
+            continue
+        if not matches_cross_platform(keep.card_data, other.card_data):
+            continue
+        if not keep.avatar_path and other.avatar_path:
+            keep, other = other, keep
+        _merge_platform_cards(db, keep, other)
+        merged += 1
+    return merged
+
+
+def _merge_platform_cards(db: Session, keep: Card, other: Card) -> None:
+    tag_ids = {link.tag_id for link in keep.card_tags}
+    for link in other.card_tags:
+        if link.tag_id not in tag_ids:
+            db.add(CardTag(card_id=keep.id, tag_id=link.tag_id, source=link.source))
+    for mapping in list(other.sync_mappings):
+        mapping.card = keep
+        mapping.synced_version_id = None
+    keep.platform_support = "both"
+    keep.rating = max(keep.rating, other.rating)
+    other.is_deleted = True
+    other.deleted_at = _utcnow()
 
 
 def soft_delete_cards(db: Session, card_ids: list[str]) -> tuple[int, list[str]]:
