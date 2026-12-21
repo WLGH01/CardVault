@@ -58,6 +58,8 @@ def _extract_card_counts(card_data: dict[str, Any]) -> tuple[int, int, int]:
 
 
 _THUMB_WIDTH_BUCKETS = (240, 480, 720)
+# Different avatars can still exhaust memory when a gallery loads all at once.
+_THUMB_SLOTS = threading.BoundedSemaphore(2)
 _THUMB_LOCKS_GUARD = threading.Lock()
 _THUMB_LOCKS: dict[str, threading.Lock] = {}
 
@@ -184,7 +186,7 @@ def _load_card_with_relations(db: Session, card_id: str) -> Card | None:
         .options(
             selectinload(Card.card_tags).selectinload(CardTag.tag),
             selectinload(Card.sync_mappings).selectinload(SyncMapping.target),
-            selectinload(Card.versions),
+            selectinload(Card.versions).defer(CardVersion.snapshot_data),
         )
         .where(Card.id == card_id)
     )
@@ -859,7 +861,7 @@ def get_avatar_path(db: Session, settings: Settings, card_id: str) -> Path | Non
     return full_path
 
 
-def _generate_thumb_for_file(
+def get_or_create_avatar_thumb(
     settings: Settings,
     orig_path: Path,
     width: int = 480,
@@ -887,14 +889,14 @@ def _generate_thumb_for_file(
         return cached
 
     lock = _get_thumb_lock(f"{orig_path.stem}:w{bucket_w}")
-    with lock:
+    with lock, _THUMB_SLOTS:
         cached = _find_cached()
         if cached is not None:
             return cached
 
         try:
-            with Image.open(orig_path) as raw_img:
-                img = ImageOps.exif_transpose(raw_img)
+            with Image.open(orig_path) as img:
+                ImageOps.exif_transpose(img, in_place=True)
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
                 img.thumbnail((bucket_w, bucket_w * 2), Image.Resampling.LANCZOS)
@@ -917,16 +919,3 @@ def _generate_thumb_for_file(
                         return orig_path, "image/png"
         except Exception:
             return orig_path, "image/png"
-
-
-def get_or_create_avatar_thumb(
-    db: Session,
-    settings: Settings,
-    card_id: str,
-    width: int = 480,
-) -> tuple[Path, str] | None:
-    """Return a disk-cached WebP (or fallback JPEG) thumbnail preserving full aspect ratio."""
-    orig_path = get_avatar_path(db, settings, card_id)
-    if orig_path is None:
-        return None
-    return _generate_thumb_for_file(settings, orig_path, width=width)

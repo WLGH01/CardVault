@@ -8,9 +8,8 @@ import sqlite3
 import tempfile
 import zipfile
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import BinaryIO
 
 from alembic import command
 from alembic.config import Config as AlembicConfig
@@ -29,8 +28,15 @@ class BackupError(ValueError):
     """Raised when a .cvbak archive is invalid or fails verification."""
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _archive_file(zf: zipfile.ZipFile, path: Path, member: str) -> str:
+    digest = hashlib.sha256()
+    info = zipfile.ZipInfo.from_file(path, member)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with path.open("rb") as src, zf.open(info, "w") as dst:
+        while chunk := src.read(256 * 1024):
+            digest.update(chunk)
+            dst.write(chunk)
+    return digest.hexdigest()
 
 
 def _safe_zip_member(name: str) -> bool:
@@ -54,7 +60,7 @@ def _export_consistent_sqlite_snapshot(db_path: Path, dest_path: Path) -> None:
         src_conn.close()
 
 
-def _read_snapshot_metadata(snapshot_db: Path) -> tuple[dict[str, int], list[tuple[str, str]]]:
+def _archive_presets_and_counts(snapshot_db: Path, zf: zipfile.ZipFile) -> dict[str, int]:
     conn = sqlite3.connect(str(snapshot_db))
     try:
         counts: dict[str, int] = {}
@@ -65,55 +71,46 @@ def _read_snapshot_metadata(snapshot_db: Path) -> tuple[dict[str, int], list[tup
             except sqlite3.Error:
                 counts[table] = 0
 
-        preset_rows: list[tuple[str, str]] = []
-        try:
-            cur = conn.execute("SELECT id, content FROM presets")
-            for pid, content_raw in cur.fetchall():
-                if isinstance(content_raw, str):
-                    preset_rows.append((str(pid), content_raw))
-                else:
-                    preset_rows.append((str(pid), json.dumps(content_raw or {}, ensure_ascii=False, indent=2)))
-        except sqlite3.Error:
-            pass
-        return counts, preset_rows
+        if counts["presets"]:
+            for pid, content in conn.execute("SELECT id, content FROM presets"):
+                try:
+                    value = json.loads(content) if isinstance(content, str) else content or {}
+                    formatted = json.dumps(value, ensure_ascii=False, indent=2)
+                except ValueError:
+                    formatted = content
+                zf.writestr(f"presets/{pid}.json", formatted.encode("utf-8"))
+        return counts
     finally:
         conn.close()
 
 
 def create_backup_archive(
     settings: Settings,
-    output_path: Path | None = None,
-) -> tuple[bytes, str, BackupManifest]:
+    output_path: Path,
+) -> tuple[str, BackupManifest]:
     ensure_data_dirs(settings)
     now = datetime.now(timezone.utc)
     filename = f"cardvault_backup_{now.strftime('%Y%m%d_%H%M%S')}.cvbak"
 
-    with tempfile.TemporaryDirectory(prefix="cv_bak_") as tmp_dir_str:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cv_bak_", dir=output_path.parent) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         snapshot_db = tmp_dir / "cardvault.db"
         _export_consistent_sqlite_snapshot(settings.db_path, snapshot_db)
-        db_bytes = snapshot_db.read_bytes()
-        db_sha256 = _sha256_bytes(db_bytes)
-        counts, preset_rows = _read_snapshot_metadata(snapshot_db)
 
         avatar_files: dict[str, str] = {}
-        buf = BytesIO()
-        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("database/cardvault.db", db_bytes)
+        archive = tmp_dir / filename
+        with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            db_sha256 = _archive_file(zf, snapshot_db, "database/cardvault.db")
 
             if settings.avatars_dir.exists():
                 for file_path in sorted(settings.avatars_dir.iterdir()):
                     if file_path.is_file():
-                        raw = file_path.read_bytes()
-                        avatar_files[file_path.name] = _sha256_bytes(raw)
-                        zf.writestr(f"cards/avatars/{file_path.name}", raw)
+                        avatar_files[file_path.name] = _archive_file(
+                            zf, file_path, f"cards/avatars/{file_path.name}"
+                        )
 
-            for pid, content_str in preset_rows:
-                try:
-                    formatted = json.dumps(json.loads(content_str), ensure_ascii=False, indent=2)
-                except Exception:
-                    formatted = content_str
-                zf.writestr(f"presets/{pid}.json", formatted.encode("utf-8"))
+            counts = _archive_presets_and_counts(snapshot_db, zf)
 
             manifest = BackupManifest(
                 format_version="1.0",
@@ -126,18 +123,15 @@ def create_backup_archive(
             )
             zf.writestr("manifest.json", manifest.model_dump_json(indent=2).encode("utf-8"))
 
-        archive_bytes = buf.getvalue()
-        if output_path is not None:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(archive_bytes)
-        return archive_bytes, filename, manifest
+        archive.replace(output_path)
+        return filename, manifest
 
 
-def inspect_backup_archive(raw_bytes: bytes) -> BackupInspectResponse:
-    archive_size = len(raw_bytes)
+def inspect_backup_archive(archive: BinaryIO) -> BackupInspectResponse:
+    archive_size = archive.seek(0, 2)
     warnings: list[str] = []
     try:
-        zf = zipfile.ZipFile(BytesIO(raw_bytes), mode="r")
+        zf = zipfile.ZipFile(archive, mode="r")
     except zipfile.BadZipFile as exc:
         return BackupInspectResponse(
             valid=False,
@@ -178,15 +172,19 @@ def inspect_backup_archive(raw_bytes: bytes) -> BackupInspectResponse:
                 error=f"manifest.json 解析失败: {exc}",
             )
 
-        db_bytes = zf.read("database/cardvault.db")
-        if not db_bytes.startswith(b"SQLite format 3\x00"):
+        with zf.open("database/cardvault.db") as src:
+            header = src.read(16)
+            digest = hashlib.sha256(header)
+            while chunk := src.read(256 * 1024):
+                digest.update(chunk)
+        if header != b"SQLite format 3\x00":
             return BackupInspectResponse(
                 valid=False,
                 archive_size=archive_size,
                 error="database/cardvault.db 不是有效的 SQLite 数据库文件",
             )
 
-        actual_db_sha = _sha256_bytes(db_bytes)
+        actual_db_sha = digest.hexdigest()
         if actual_db_sha != manifest.db_sha256:
             return BackupInspectResponse(
                 valid=False,
@@ -199,7 +197,9 @@ def inspect_backup_archive(raw_bytes: bytes) -> BackupInspectResponse:
             if member_path not in names:
                 warnings.append(f"缺少头像文件: {fname}")
                 continue
-            if _sha256_bytes(zf.read(member_path)) != expected_hash:
+            with zf.open(member_path) as src:
+                actual_hash = hashlib.file_digest(src, "sha256").hexdigest()
+            if actual_hash != expected_hash:
                 return BackupInspectResponse(
                     valid=False,
                     archive_size=archive_size,
@@ -223,8 +223,8 @@ def _run_alembic_upgrade(settings: Settings) -> None:
         command.upgrade(cfg, "head")
 
 
-def restore_backup_archive(settings: Settings, raw_bytes: bytes) -> BackupRestoreResponse:
-    inspection = inspect_backup_archive(raw_bytes)
+def restore_backup_archive(settings: Settings, archive: BinaryIO) -> BackupRestoreResponse:
+    inspection = inspect_backup_archive(archive)
     if not inspection.valid or inspection.manifest is None:
         raise BackupError(inspection.error or "备份归档校验失败")
 
@@ -235,13 +235,15 @@ def restore_backup_archive(settings: Settings, raw_bytes: bytes) -> BackupRestor
         staged_avatars = tmp_dir / "avatars"
         staged_avatars.mkdir(parents=True, exist_ok=True)
 
-        with zipfile.ZipFile(BytesIO(raw_bytes), mode="r") as zf:
-            staged_db.write_bytes(zf.read("database/cardvault.db"))
+        with zipfile.ZipFile(archive, mode="r") as zf:
+            with zf.open("database/cardvault.db") as src, staged_db.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
             for member in zf.namelist():
                 if member.startswith("cards/avatars/") and not member.endswith("/"):
                     fname = PurePosixPath(member).name
                     if fname:
-                        (staged_avatars / fname).write_bytes(zf.read(member))
+                        with zf.open(member) as src, (staged_avatars / fname).open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
 
         # Verify staged SQLite opens cleanly and has required core tables
         conn = sqlite3.connect(str(staged_db))

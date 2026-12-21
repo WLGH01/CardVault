@@ -196,21 +196,14 @@ def get_card_avatar(
     headers = {
         "Cache-Control": "public, max-age=31536000, immutable" if v else "public, max-age=3600"
     }
-    if thumb:
-        thumb_res = get_or_create_avatar_thumb(
-            db,
-            request.app.state.settings,
-            card_id,
-            width=w,
-        )
-        if thumb_res is None:
-            raise HTTPException(status_code=404, detail="Avatar not found")
-        thumb_path, media_type = thumb_res
-        return FileResponse(path=thumb_path, media_type=media_type, headers=headers)
-
     avatar = get_avatar_path(db, request.app.state.settings, card_id)
+    # Return the connection before waiting for an image decoder or sending a file.
+    db.close()
     if avatar is None:
         raise HTTPException(status_code=404, detail="Avatar not found")
+    if thumb:
+        path, media_type = get_or_create_avatar_thumb(request.app.state.settings, avatar, width=w)
+        return FileResponse(path=path, media_type=media_type, headers=headers)
     return FileResponse(path=avatar, media_type="image/png", headers=headers)
 
 

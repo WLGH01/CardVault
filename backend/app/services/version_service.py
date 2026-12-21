@@ -45,17 +45,16 @@ def _version_to_item(ver: CardVersion) -> CardVersionItem:
 
 
 def list_versions(db: Session, card_id: str) -> list[CardVersionItem] | None:
-    card = db.get(Card, card_id)
-    if card is None:
+    if db.scalar(select(Card.id).where(Card.id == card_id)) is None:
         return None
     versions = (
         db.execute(
             select(CardVersion)
             .where(CardVersion.card_id == card_id)
             .order_by(CardVersion.version_number.desc(), CardVersion.created_at.desc())
+            .execution_options(yield_per=8)
         )
         .scalars()
-        .all()
     )
     return [_version_to_item(v) for v in versions]
 

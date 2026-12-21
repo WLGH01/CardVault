@@ -242,6 +242,7 @@ def test_cvbak_backup_inspect_and_full_restore(client):
     exp_res = tc.get("/api/backup/export")
     assert exp_res.status_code == 200
     cvbak_bytes = exp_res.content
+    assert not any(settings.exports_dir.iterdir())
 
     with zipfile.ZipFile(BytesIO(cvbak_bytes), "r") as zf:
         names = set(zf.namelist())
