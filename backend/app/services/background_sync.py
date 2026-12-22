@@ -16,7 +16,7 @@ from watchfiles import Change, awatch
 from app.core.config import Settings
 from app.db.database import get_session_factory
 from app.db.models import Card, SyncCommand, SyncMapping, SyncTarget
-from app.services.sync_service import pull_from_target, sync_st_directory
+from app.services.sync_service import _PULL_BATCH_SIZE, pull_from_target, sync_st_directory
 
 log = logging.getLogger(__name__)
 
@@ -31,8 +31,12 @@ def _target():
 def _pull(settings: Settings, ids: list[str] | None):
     with get_session_factory()(expire_on_commit=False) as db:
         with httpx.Client(timeout=httpx.Timeout(15, connect=3)) as client:
-            pull_from_target(db, settings, "rphub", http_client=client, remote_ids=ids or None,
-                             inventory=ids == [])
+            if ids:
+                for start in range(0, len(ids), _PULL_BATCH_SIZE):
+                    pull_from_target(db, settings, "rphub", http_client=client,
+                                     remote_ids=ids[start:start + _PULL_BATCH_SIZE])
+            else:
+                pull_from_target(db, settings, "rphub", http_client=client, inventory=ids == [])
 
 
 async def _listen(url: str, key: str, queue: asyncio.Queue):

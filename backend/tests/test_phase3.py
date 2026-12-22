@@ -767,6 +767,65 @@ def test_inventory_hydrates_only_new_cards_and_preserves_cache_on_error(client):
     assert rp["inventory_at"] and rp["status"] == "error"
 
 
+def test_batched_full_sync_stages_before_import_and_refreshes_metadata(client):
+    tc, settings = client
+    tc.put("/api/sync/targets/rphub", json={"endpoint_url": "http://rp.test", "api_key": "test"})
+    names = {str(i): f"Card {i}" for i in range(8)}
+    batches = []
+    fail_last = True
+
+    def handler(request):
+        if request.url.params.get("inventory") == "1":
+            return httpx.Response(200, json={"inventory": True, "cards": [
+                {"remote_id": rid, "name": name} for rid, name in names.items()
+            ]})
+        ids = request.url.params.get_list("id")
+        batches.append(ids)
+        if fail_last and "7" in ids:
+            return httpx.Response(200, json={"partial": True, "cards": []})
+        return httpx.Response(200, json={"partial": True, "cards": [
+            {"remote_id": rid, "name": names[rid], "tags": [names[rid]],
+             "card_data": {"name": names[rid], "description": rid * 140000}}
+            for rid in reversed(ids)
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as remote, get_session_factory()() as db:
+        pull_from_target(db, settings, "rphub", http_client=remote)
+        assert tc.get("/api/cards").json()["total"] == 0
+        assert [len(batch) for batch in batches] == [6, 2]
+        fail_last = False
+        assert pull_from_target(db, settings, "rphub", http_client=remote).imported_count == 8
+        names["0"] = "NewTag"
+        del names["1"]
+        fail_last = True
+        pull_from_target(db, settings, "rphub", http_client=remote)
+        assert len(tc.get("/api/sync/overview").json()["rphub_cards"]) == 8
+        fail_last = False
+        result = pull_from_target(db, settings, "rphub", http_client=remote)
+        assert result.matched_count == 7 and result.removed_count == 1
+    cards = tc.get("/api/cards").json()["items"]
+    card = next(c for c in cards if c["name"] == "Card 0")
+    assert "NewTag" in {t["name"] for t in card["tags"]}
+
+
+def test_batched_deploy_preserves_result_order(client):
+    tc, settings = client
+    tc.put("/api/sync/targets/rphub", json={"endpoint_url": "http://rp.test", "api_key": "test"})
+    ids = [item["card"]["id"] for item in tc.post("/api/cards/import", files=[
+        ("files", (f"{i}.png", _make_card_png(f"Batch {i}", []), "image/png")) for i in range(6)
+    ]).json()["results"]]
+
+    def handler(request):
+        cid = json.loads(request.content)["card_id"]
+        return httpx.Response(500 if cid == ids[4] else 200, json={"remote_id": cid})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as remote, get_session_factory()() as db:
+        result = deploy_cards_to_target(db, settings, "rphub", ids, http_client=remote)
+    assert [item.card_id for item in result.results] == ids
+    assert result.deployed_count == 5 and result.failed_count == 1
+    assert not result.results[4].success
+
+
 def test_st_failed_deploy_and_unconfirmed_remove(client):
     tc, _ = client
     headers = {"X-API-Key": "phase3-secret-key"}

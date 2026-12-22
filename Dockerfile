@@ -31,7 +31,10 @@ COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /app/data
 
-ENV PYTHONUNBUFFERED=1 \
+# Limit glibc worker arenas and return large free regions after sync bursts.
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=262144 \
+    PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CARDVAULT_DATA_DIR=/app/data \
     CARDVAULT_STATIC_DIR=/app/frontend/dist \

@@ -4,12 +4,13 @@ import base64
 import concurrent.futures
 import json
 import secrets
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
 import httpx
@@ -343,7 +344,7 @@ def _attach_avatar_if_missing(
     if refreshed is not None and refreshed.avatar_path:
         versions_missing = (
             db.execute(
-                select(CardVersion).where(
+                select(CardVersion).options(defer(CardVersion.snapshot_data)).where(
                     CardVersion.card_id == card_id,
                     CardVersion.avatar_path.is_(None),
                 )
@@ -395,6 +396,7 @@ def _fetch_rphub_avatar_bytes(
         if target.api_key:
             headers["X-API-Key"] = target.api_key
         resp = client_ctx.get(req_url, headers=headers)
+        _release_buffered_stream(resp)
         if resp.status_code == 200 and resp.content:
             return resp.content
     except Exception:
@@ -430,45 +432,6 @@ def deploy_cards_to_target(
     should_close = http_client is None
     try:
         if use_direct_http and len(card_ids) > 1:
-            unique_ids = list(dict.fromkeys(card_ids))
-            loaded_cards = (
-                db.execute(
-                    select(Card)
-                    .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
-                    .where(Card.id.in_(unique_ids), Card.is_deleted.is_(False))
-                )
-                .scalars()
-                .all()
-            )
-            cards_by_id = {c.id: c for c in loaded_cards}
-
-            prepared: list[tuple[int, str, str, dict[str, Any]]] = []
-            ordered_results: list[SyncDeployItemResult | None] = [None] * len(card_ids)
-            for idx, cid in enumerate(card_ids):
-                card = cards_by_id.get(cid)
-                if card is None:
-                    failed_count += 1
-                    ordered_results[idx] = SyncDeployItemResult(
-                        card_id=cid,
-                        success=False,
-                        mode="direct",
-                        error="角色卡不存在或已移入回收站",
-                    )
-                    continue
-                exported = export_card_bytes(db, settings, cid, fmt="png")
-                assert exported is not None
-                png_bytes, filename, _ = exported
-                tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
-                body = {
-                    "card_id": card.id,
-                    "name": card.name,
-                    "filename": filename,
-                    "card_data": card.card_data or {},
-                    "tags": tags,
-                    "png_base64": base64.b64encode(png_bytes).decode("ascii"),
-                }
-                prepared.append((idx, cid, card.id, body))
-
             endpoint_url = target.endpoint_url
             req_headers = _rphub_headers(target)
 
@@ -480,6 +443,7 @@ def deploy_cards_to_target(
                         headers=req_headers,
                         json=body,
                     )
+                    _release_buffered_stream(resp)
                     if resp.status_code >= 400:
                         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
                     resp_json = resp.json() if resp.content else {}
@@ -488,32 +452,81 @@ def deploy_cards_to_target(
                 except Exception as exc:
                     return idx, cid, card_id, None, str(exc)
 
-            if prepared:
-                max_workers = min(4, len(prepared))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    post_outcomes = list(pool.map(_post_one, prepared))
-                for idx, cid, card_id, remote_id, err in post_outcomes:
-                    if err is None and remote_id is not None:
-                        _upsert_mapping(db, card_id, target.id, remote_id)
-                        _upgrade_platform_support(cards_by_id[card_id], target_type)
-                        target.status = "online"
-                        target.last_sync_at = now
-                        deployed_count += 1
-                        ordered_results[idx] = SyncDeployItemResult(
-                            card_id=cid,
-                            success=True,
-                            mode="direct",
-                            remote_id=remote_id,
-                        )
-                    else:
-                        target.status = "error"
+            ordered_results: list[SyncDeployItemResult | None] = [None] * len(card_ids)
+            # Keep at most one worker batch of PNGs and JSON payloads in flight.
+            for start in range(0, len(card_ids), 4):
+                batch_ids = card_ids[start:start + 4]
+                unique_ids = list(dict.fromkeys(batch_ids))
+                loaded_cards = (
+                    db.execute(
+                        select(Card)
+                        .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                        .where(Card.id.in_(unique_ids), Card.is_deleted.is_(False))
+                    )
+                    .scalars()
+                    .all()
+                )
+                cards_by_id = {c.id: c for c in loaded_cards}
+
+                prepared: list[tuple[int, str, str, dict[str, Any]]] = []
+                for idx, cid in enumerate(batch_ids, start):
+                    card = cards_by_id.get(cid)
+                    if card is None:
                         failed_count += 1
                         ordered_results[idx] = SyncDeployItemResult(
                             card_id=cid,
                             success=False,
                             mode="direct",
-                            error=err or "部署失败",
+                            error="角色卡不存在或已移入回收站",
                         )
+                        continue
+                    exported = export_card_bytes(db, settings, cid, fmt="png")
+                    assert exported is not None
+                    png_bytes, filename, _ = exported
+                    tags = [ct.tag.name for ct in card.card_tags if ct.tag is not None]
+                    body = {
+                        "card_id": card.id,
+                        "name": card.name,
+                        "filename": filename,
+                        "card_data": card.card_data or {},
+                        "tags": tags,
+                        "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+                    }
+                    prepared.append((idx, cid, card.id, body))
+                    del body, exported, png_bytes
+
+                if prepared:
+                    max_workers = min(4, len(prepared))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        post_outcomes = list(pool.map(_post_one, prepared))
+                    for idx, cid, card_id, remote_id, err in post_outcomes:
+                        if err is None and remote_id is not None:
+                            _upsert_mapping(db, card_id, target.id, remote_id)
+                            _upgrade_platform_support(cards_by_id[card_id], target_type)
+                            target.status = "online"
+                            target.last_sync_at = now
+                            deployed_count += 1
+                            ordered_results[idx] = SyncDeployItemResult(
+                                card_id=cid,
+                                success=True,
+                                mode="direct",
+                                remote_id=remote_id,
+                            )
+                        else:
+                            target.status = "error"
+                            failed_count += 1
+                            ordered_results[idx] = SyncDeployItemResult(
+                                card_id=cid,
+                                success=False,
+                                mode="direct",
+                                error=err or "部署失败",
+                            )
+
+                # Dirty ORM instances can stay in the session until commit.
+                for loaded in loaded_cards:
+                    if loaded in db.dirty:
+                        db.expire(loaded, ["card_data"])
+                prepared.clear()
 
             results = [r for r in ordered_results if r is not None]
         else:
@@ -848,30 +861,77 @@ def _reconcile_stale_mappings(
     return removed
 
 
-def _hydrate_inventory(db: Session, target: SyncTarget, client: httpx.Client, rows: list[dict]):
-    """Only request bodies for remote IDs that don't have a local mapping yet."""
+_PULL_BATCH_SIZE = 6
+
+
+def _release_buffered_stream(response: httpx.Response) -> None:
+    # HTTPX wraps the stream with a back-reference to its response. Once
+    # buffered and closed, break that cycle so large bodies don't wait for GC.
+    if response.is_closed:
+        response.stream = httpx.ByteStream(b"")
+
+
+def _hydrate_inventory(
+    db: Session, target: SyncTarget, client: httpx.Client, rows: list[dict],
+    spool: BinaryIO, *, new_only: bool,
+) -> dict[str, int]:
+    """Validate the entire snapshot before importing or removing any mappings.
+
+    RP-Hub inventory has no revision, tags or avatar flags. Full checks still
+    need those fields, but mapped cards never consume the body in the fast path.
+    Stage new bodies separately so batches don't accumulate in memory.
+    """
     known = set(db.scalars(select(SyncMapping.remote_id).where(SyncMapping.target_id == target.id)))
-    missing = {}
+    requested = {}
     for row in rows:
         rid = row.get("remote_id")
-        if not isinstance(rid, str) or not rid.strip():
-            raise ValueError("远端清单缺少角色 ID")
-        if rid not in known:
-            missing[rid] = row
-    ids = list(missing)
-    for start in range(0, len(ids), 80):
+        if not isinstance(rid, str) or not rid.strip() or rid != rid.strip() or rid in requested:
+            raise ValueError("Invalid remote inventory ID")
+        requested[rid] = row
+    ids = [rid for rid in requested if not new_only or rid not in known]
+    offsets = {}
+    for start in range(0, len(ids), _PULL_BATCH_SIZE):
+        batch = ids[start:start + _PULL_BATCH_SIZE]
         response = client.get(f"{target.endpoint_url}/api/sync/list",
-                              headers=_rphub_headers(target), params={"id": ids[start:start+80]})
+                              headers=_rphub_headers(target), params={"id": batch})
+        _release_buffered_stream(response)
         response.raise_for_status()
         data = response.json()
-        if not data.get("partial") or not isinstance(data.get("cards"), list):
-            raise ValueError("无法拉取新增角色")
+        del response
+        if (not isinstance(data, dict) or data.get("ok") is False
+                or not data.get("partial") or not isinstance(data.get("cards"), list)):
+            raise ValueError("Invalid RP-Hub detail response")
+        pending = set(batch)
         for item in data["cards"]:
-            rid = item.get("remote_id")
-            if rid in missing:
-                missing.pop(rid).update(item)
-    if missing:
-        raise ValueError("核对期间远端清单发生变化，请重试")
+            rid = item.get("remote_id") if isinstance(item, dict) else None
+            if rid not in pending:
+                raise ValueError("Unexpected RP-Hub detail ID")
+            pending.remove(rid)
+            if rid in known:
+                requested[rid].update({key: item[key] for key in (
+                    "name", "tags", "has_avatar", "avatar_url", "avatar_base64"
+                ) if key in item})
+            else:
+                offsets[rid] = spool.tell()
+                spool.write(json.dumps(item, ensure_ascii=False).encode("utf-8") + b"\n")
+            del item
+        if pending:
+            raise ValueError("RP-Hub inventory changed during sync")
+        del data
+    return offsets
+
+
+def _staged_cards(rows: list[dict], offsets: dict[str, int], spool: BinaryIO):
+    for row in rows:
+        if offsets and row.get("remote_id") in offsets:
+            spool.seek(offsets[row["remote_id"]])
+            row.update(json.loads(spool.readline()))
+        yield row
+        row.clear()
+
+
+def _avatar_source(item: dict) -> dict:
+    return {key: item[key] for key in ("has_avatar", "avatar_url", "avatar_base64") if key in item}
 
 
 def pull_from_target(
@@ -942,6 +1002,8 @@ def pull_from_target(
         imported_count = 0
         removed_count = 0
         seen_card_ids: set[str] = set()
+        spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+        offsets = {}
         avatars: dict[str, tuple[dict, str]] = {}
         tag_cache: dict[str, set[int]] = {}
         try:
@@ -949,8 +1011,9 @@ def pull_from_target(
                 resp = client_ctx.get(
                     f"{target.endpoint_url}/api/sync/list",
                     headers=_rphub_headers(target),
-                    params={"id": remote_ids} if remote_ids else ({"inventory": "1"} if inventory else None),
+                    params={"id": remote_ids} if remote_ids else {"inventory": "1"},
                 )
+                _release_buffered_stream(resp)
                 if resp.status_code >= 400:
                     target.status = "error"
                     db.commit()
@@ -965,8 +1028,11 @@ def pull_from_target(
                         or not all(isinstance(row, dict) and any(row.get(k) for k in
                                    ("remote_id", "uuid", "id", "name")) for row in payload["cards"])):
                     raise ValueError("无效的远端清单，保留上次记录")
+                del resp
                 if payload.get("inventory"):
-                    _hydrate_inventory(db, target, client_ctx, payload["cards"])
+                    offsets = _hydrate_inventory(
+                        db, target, client_ctx, payload["cards"], spool, new_only=inventory,
+                    )
             except Exception as exc:
                 target.status = "error"
                 db.commit()
@@ -976,7 +1042,7 @@ def pull_from_target(
                     message=f"拉取失败: {exc}",
                 )
 
-            remote_cards = payload["cards"]
+            remote_cards = _staged_cards(payload["cards"], offsets, spool)
 
             filters = [SyncMapping.target_id == target.id]
             if remote_ids:
@@ -985,10 +1051,10 @@ def pull_from_target(
                 db.execute(
                     select(SyncMapping)
                     .options(
-                        selectinload(SyncMapping.card).load_only(
-                            Card.id, Card.is_deleted, Card.platform_support, Card.avatar_path
-                        ),
-                        selectinload(SyncMapping.card)
+                        # Include both states so SQLite can use the covering index
+                        # without reading overflow pages behind card_data.
+                        selectinload(SyncMapping.card.and_(Card.is_deleted.in_([False, True])))
+                        .load_only(Card.id, Card.is_deleted, Card.platform_support, Card.avatar_path)
                         .selectinload(Card.card_tags)
                         .selectinload(CardTag.tag),
                     )
@@ -1047,7 +1113,7 @@ def pull_from_target(
                                 db, fast_card.id, missing_tags, source="st_import", tag_cache=tag_cache
                             )
                     if (item.get("has_avatar") or item.get("avatar_url") or item.get("avatar_base64")) and not _card_has_avatar_file(settings, fast_card):
-                        avatars[fast_card.id] = (item, remote_id)
+                        avatars[fast_card.id] = (_avatar_source(item), remote_id)
                     seen_card_ids.add(fast_card.id)
                     matched_count += 1
                     continue
@@ -1106,7 +1172,7 @@ def pull_from_target(
                             except Exception:
                                 avatar_bytes = None
                         if avatar_bytes is None:
-                            avatars[card.id] = (item, remote_id)
+                            avatars[card.id] = (_avatar_source(item), remote_id)
                         else:
                             _attach_avatar_if_missing(db, settings, card.id, avatar_bytes)
                     seen_card_ids.add(card.id)
@@ -1124,7 +1190,7 @@ def pull_from_target(
                     if imp.success and imp.card is not None:
                         _upsert_mapping(db, imp.card.id, target.id, remote_id or imp.card.id).remote_name = name or None
                         if not imp.card.has_avatar and any(item.get(k) for k in ("has_avatar", "avatar_url", "avatar_base64")):
-                            avatars[imp.card.id] = (item, remote_id)
+                            avatars[imp.card.id] = (_avatar_source(item), remote_id)
                         seen_card_ids.add(imp.card.id)
                         if imp.duplicate:
                             matched_count += 1
@@ -1149,6 +1215,7 @@ def pull_from_target(
                         for cid, future in downloads:
                             _attach_avatar_if_missing(db, settings, cid, future.result())
         finally:
+            spool.close()
             if should_close:
                 client_ctx.close()
 
@@ -1353,7 +1420,7 @@ def external_list_pending_commands(
         loaded_cards = (
             db.execute(
                 select(Card)
-                .options(selectinload(Card.card_tags).selectinload(CardTag.tag))
+                .options(load_only(Card.id, Card.name), selectinload(Card.card_tags).selectinload(CardTag.tag))
                 .where(Card.id.in_(card_ids))
             )
             .scalars()

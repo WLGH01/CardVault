@@ -705,23 +705,30 @@ def replace_card_avatar(
 def reconcile_platform_cards(db: Session) -> int:
     """Repair already mapped pairs during full sync without loading the whole vault."""
     db.flush()
-    names = (select(Card.name).where(Card.is_deleted.is_(False))
-             .group_by(Card.name).having(func.count() == 2,
-                 func.min(Card.platform_support) == "rphub",
-                 func.max(Card.platform_support) == "sillytavern"))
-    pairs: dict[str, dict[str, Card]] = {}
-    for card in db.scalars(select(Card).where(Card.is_deleted.is_(False), Card.name.in_(names))
-                           .execution_options(populate_existing=True)):
-        pairs.setdefault(card.name, {})[card.platform_support] = card
+    # Group only indexed metadata. Load the two bodies for comparison
+    # after checking the mappings, never the entire set of candidate pairs.
+    pairs = db.execute(
+        select(func.min(Card.id), func.max(Card.id)).where(Card.is_deleted.is_(False))
+        .group_by(Card.name).having(func.count() == 2,
+            func.min(Card.platform_support) == "rphub",
+            func.max(Card.platform_support) == "sillytavern")
+    ).all()
     merged = 0
-    for pair in pairs.values():
+    for ids in pairs:
+        pair = {card.platform_support: card for card in db.scalars(
+            select(Card).options(defer(Card.card_data)).where(Card.id.in_(ids))
+            .execution_options(populate_existing=True)
+        )}
         keep, other = pair["sillytavern"], pair["rphub"]
         mappings = keep.sync_mappings + other.sync_mappings
         if not mappings or any(m.remote_id.startswith("pending:") for m in mappings):
             continue
         if {m.target_id for m in keep.sync_mappings} & {m.target_id for m in other.sync_mappings}:
             continue
-        if not matches_cross_platform(keep.card_data, other.card_data):
+        matches = matches_cross_platform(keep.card_data, other.card_data)
+        db.expire(keep, ["card_data"])
+        db.expire(other, ["card_data"])
+        if not matches:
             continue
         if not keep.avatar_path and other.avatar_path:
             keep, other = other, keep
